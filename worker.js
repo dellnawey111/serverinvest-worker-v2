@@ -48,7 +48,11 @@ export default {
         const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
         const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Бот подключён` }) : null;
-        return json({ ok: set.ok, config, webhook: info.result, adminMessage: test && (test.ok || test.description) });
+        // что cisPay реально разрешает этому магазину прямо сейчас
+        const cispay = await fetch('https://api.cispay.app/store/capabilities', {
+          headers: { 'X-Shop-ID': env.CISPAY_SHOP_ID || '', 'X-Api-Key': env.CISPAY_API_KEY || '' },
+        }).then(async r => ({ status: r.status, data: await r.json() })).catch(e => ({ error: e.message }));
+        return json({ ok: set.ok, config, cispay, webhook: info.result, adminMessage: test && (test.ok || test.description) });
       }
 
       // Все админские методы требуют токен из /api/admin/login
