@@ -29,6 +29,32 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
 
     try {
+      // БОТ
+      if (path === '/webhook' && request.method === 'POST') {
+        if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('Forbidden', { status: 403 });
+        const update = await request.json();
+        // всегда отвечаем 200, чтобы Telegram не повторял апдейт бесконечно
+        try { await handleUpdate(env, update); } catch (e) { console.error('Bot error:', e.stack || e.message); }
+        return new Response('ok');
+      }
+
+      // Подключение бота и диагностика: /setup?key=ADMIN_PASSWORD
+      if (path === '/setup') {
+        if (!env.ADMIN_PASSWORD || url.searchParams.get('key') !== env.ADMIN_PASSWORD) return json({ error: 'Forbidden' }, 403);
+        const config = { BOT_TOKEN: !!env.BOT_TOKEN, ADMIN_ID: !!env.ADMIN_ID, KV_WITHDRAWALS: !!env.WITHDRAWALS };
+        if (!env.BOT_TOKEN) return json({ ok: false, config });
+        const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
+        const info = await tg(env, 'getWebhookInfo', {});
+        const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, text: '✅ Бот подключён' }) : null;
+        return json({ ok: set.ok, config, webhook: info.result, adminMessage: test && (test.ok || test.description) });
+      }
+
+      // Все админские методы требуют токен из /api/admin/login
+      if (path.startsWith('/api/admin/') && path !== '/api/admin/login') {
+        const token = getToken(request);
+        if (!token || !await env.WITHDRAWALS.get(`admin_session:${token}`)) return json({ error: 'Unauthorized' }, 401);
+      }
+
       // 1. АВТОРИЗАЦИЯ
       if (path === '/api/auth/login' && request.method === 'POST') {
         const { username, password } = await request.json();
@@ -59,6 +85,7 @@ export default {
         const body = await request.json().catch(() => ({}));
         const initData = body.initData || '';
         if (!initData) return json({ ok: false, error: 'No initData' }, 400);
+        if (!await verifyInitData(env, initData)) return json({ ok: false, error: 'bad_signature' }, 401);
         const params = new URLSearchParams(initData);
         const userStr = params.get('user');
         if (!userStr) return json({ ok: false, error: 'no_user' }, 401);
@@ -161,17 +188,23 @@ export default {
 
       // 4. ВЫВОД
       if (path === '/api/withdraw' && request.method === 'POST') {
+        const user = await getSessionUser(env, request);
+        if (!user) return json({ error: 'Unauthorized' }, 401);
         const body = await request.json();
-        const { username, userId, amount, date } = body;
-        if (!username || !amount || !userId) return json({ error: 'Missing fields' }, 400);
+        const { date } = body;
+        const amount = Number(body.amount);
+        const { username, id: userId } = user;
+        if (!(amount > 0)) return json({ error: 'Неверная сумма' }, 400);
+        if (amount > (Number(user.balance) || 0)) return json({ error: 'Недостаточно средств' }, 400);
         const withdrawalId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({ id: withdrawalId, username, userId, amount: Number(amount), date, status: 'pending', createdAt: Date.now() }), { expirationTtl: 60 * 60 * 24 * 30 });
         return json({ ok: true, withdrawalId });
       }
 
       if (path === '/api/withdraw/list' && request.method === 'GET') {
-        const userId = url.searchParams.get('userId');
-        if (!userId) return json({ error: 'Missing userId' }, 400);
+        const user = await getSessionUser(env, request);
+        if (!user) return json({ error: 'Unauthorized' }, 401);
+        const userId = user.id;
         const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' });
         const result = [];
         for (const key of list.keys) { 
@@ -309,6 +342,9 @@ export default {
         const userRaw = await env.WITHDRAWALS.get(userKey);
         if (!userRaw) return json({ error: 'User not found' }, 404);
         const user = JSON.parse(userRaw);
+        if ((user.usedPromos || []).includes(promoIdRaw)) return json({ error: 'Вы уже активировали этот промокод' }, 400);
+        if (promo.maxUses > 0 && (promo.usedCount || 0) >= promo.maxUses) return json({ error: 'Лимит активаций исчерпан' }, 400);
+        user.usedPromos = [...(user.usedPromos || []), promoIdRaw];
         const amount = Number(promo.amount) || 0;
         user.balance = Math.round(((Number(user.balance) || 0) + amount) * 100) / 100;
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
@@ -327,7 +363,9 @@ export default {
       if (path === '/api/admin/login' && request.method === 'POST') {
         const { login, password } = await request.json();
         if (login === env.ADMIN_LOGIN && password === env.ADMIN_PASSWORD) {
-          return json({ ok: true, token: 'adm_' + Date.now() });
+          const token = 'adm_' + crypto.randomUUID();
+          await env.WITHDRAWALS.put(`admin_session:${token}`, '1', { expirationTtl: 60 * 60 * 24 });
+          return json({ ok: true, token });
         }
         return json({ error: 'Неверный логин или пароль' }, 401);
       }
@@ -434,30 +472,10 @@ export default {
         const { text } = await request.json();
         if (!text || !text.trim()) return json({ error: 'Пустой текст' }, 400);
         
-        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
-        let sent = 0, failed = 0;
-        
-        for (const key of list.keys) {
-          const raw = await env.WITHDRAWALS.get(key.name);
-          if (!raw) continue;
-          const user = JSON.parse(raw);
-          if (!user.telegramChatId) continue;
-          
-          try {
-            const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ chat_id: user.telegramChatId, text: text, parse_mode: 'HTML', disable_web_page_preview: true }),
-            });
-            const data = await res.json();
-            if (data.ok) sent++;
-            else failed++;
-          } catch (e) {
-            failed++;
-          }
-          await new Promise(r => setTimeout(r, 50));
-        }
-        return json({ ok: true, sent, failed });
+        const total = await queueBroadcast(env, { method: 'sendMessage', params: { text, parse_mode: 'HTML' } });
+        if (total === null) return json({ error: 'Предыдущая рассылка ещё идёт' }, 409);
+        const q = await processQueue(env);
+        return json({ ok: true, sent: q.sent, failed: q.failed, queued: total });
       }
 
       return json({ error: 'Not found', path }, 404);
@@ -468,7 +486,8 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(accrueDailyIncome(env));
+    // "* * * * *" досылает рассылку, остальные расписания начисляют доход
+    ctx.waitUntil(event.cron.startsWith('*') ? processQueue(env) : accrueDailyIncome(env));
   }
 };
 
@@ -561,4 +580,239 @@ async function accrueDailyIncome(env) {
     }
   }
   console.log("Начисление завершено.");
+}
+
+// ═══════════════════════════════════════════════════════════
+// TELEGRAM-БОТ (без внешних библиотек)
+// ═══════════════════════════════════════════════════════════
+
+const SITE_URL = 'https://server-invest.ru';
+const SUPPORT_URL = 'https://t.me/serverinvestsupp_bot';
+
+async function tg(env, method, params) {
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!data.ok) console.error(method, data.description);
+  return data;
+}
+
+const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const emoji = (id, ch) => `<tg-emoji emoji-id="${id}">${ch}</tg-emoji>`;
+
+// Если Telegram не принял премиум-эмодзи или оформление кнопок, отправляем обычный вариант
+async function sendSafe(env, method, params) {
+  let res = await tg(env, method, params);
+  if (res.ok) return res;
+  const plain = JSON.parse(JSON.stringify(params, (k, v) => (k === 'icon_custom_emoji_id' || k === 'style') ? undefined : v));
+  for (const f of ['text', 'caption']) if (plain[f]) plain[f] = plain[f].replace(/<\/?tg-emoji[^>]*>/g, '');
+  return tg(env, method, plain);
+}
+
+async function webhookSecret(env) {
+  return (await hmacHex(env.BOT_TOKEN, 'webhook')).slice(0, 48);
+}
+
+async function ensureAccount(env, from, chatId) {
+  const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
+  if (linkRaw) {
+    const raw = await env.WITHDRAWALS.get(`user:${JSON.parse(linkRaw).username.toLowerCase()}`);
+    if (raw) return { user: JSON.parse(raw), isNew: false };
+  }
+  const base = from.username || `user_${chatId}`;
+  let login;
+  do { login = `${base}${Math.floor(1000 + Math.random() * 9000)}`; }
+  while (await env.WITHDRAWALS.get(`user:${login.toLowerCase()}`));
+  const password = [...crypto.getRandomValues(new Uint8Array(8))].map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
+  const user = {
+    id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
+    telegramChatId: chatId, telegramUsername: from.username || '', createdAt: Date.now(), refCode: generateRefCode(login),
+  };
+  await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
+  await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
+  return { user, isNew: true };
+}
+
+async function handleStart(env, msg) {
+  const chatId = String(msg.chat.id);
+  const { user, isNew } = await ensureAccount(env, msg.from, chatId);
+
+  await sendSafe(env, 'sendMessage', {
+    chat_id: chatId, parse_mode: 'HTML',
+    text: `${emoji('5312326644764018054', '✅')} <b>${isNew ? 'Аккаунт создан и привязан к Telegram.' : 'Ваш аккаунт привязан к Telegram.'}</b>\n\n` +
+      `${emoji('5879770735999717115', '👤')} <b>login:</b> <code>${esc(user.username)}</code>\n` +
+      `${emoji('6005570495603282482', '🔑')} <b>password:</b> <code>${esc(user.password)}</code>\n\n` +
+      `${emoji('5879895758202735862', '🔒')} <b>Сохраните эти данные.</b>\n` +
+      `${emoji('5879585266426973039', '🌐')} <b>Они понадобятся для входа в веб-версию.</b>`,
+  });
+
+  const welcome = {
+    chat_id: chatId, parse_mode: 'HTML',
+    caption: `${emoji('5197288647275071607', '🛡')} <b>Welcome to Server Invest</b>\n\n` +
+      `${emoji('5341463415137263205', '👁')} <b>Платформа аренды вычислительных мощностей с ежедневным доходом.</b>`,
+    reply_markup: { inline_keyboard: [
+      [{ text: 'Open the App', web_app: { url: SITE_URL }, icon_custom_emoji_id: '5983399041197675256', style: 'primary' }],
+      [{ text: 'Support', url: SUPPORT_URL, icon_custom_emoji_id: '5985774024968379294', style: 'primary' }],
+    ] },
+  };
+  const photo = await sendSafe(env, 'sendPhoto', { ...welcome, photo: `${SITE_URL}/logo.jpg` });
+  if (!photo.ok) await sendSafe(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: welcome.caption, reply_markup: welcome.reply_markup });
+
+  if (isNew && env.ADMIN_ID) {
+    await tg(env, 'sendMessage', {
+      chat_id: env.ADMIN_ID, parse_mode: 'HTML',
+      text: `👤 <b>Новый пользователь!</b>\n\nЛогин: <code>${esc(user.username)}</code>\nTG: ${msg.from.username ? '@' + esc(msg.from.username) : 'без username'}\nID: <code>${chatId}</code>`,
+    });
+  }
+}
+
+// ── Рассылка ───────────────────────────────────────────────
+const cancelRow = [{ text: '❌ Отмена', callback_data: 'bc_cancel' }];
+
+function parseButtons(text) {
+  const rows = [];
+  for (const line of text.split('\n').map(l => l.trim()).filter(Boolean)) {
+    const row = [];
+    for (const part of line.split('|')) {
+      const m = part.trim().match(/^(.+?)\s+[-–—]\s+((?:https?|tg):\/\/\S+)$/);
+      if (!m) return null;
+      row.push({ text: m[1], url: m[2] });
+    }
+    rows.push(row);
+  }
+  return rows.length ? { inline_keyboard: rows } : null;
+}
+
+function buildContent(msg) {
+  const raw = msg.text ?? msg.caption ?? '';
+  const entities = msg.entities || msg.caption_entities || [];
+  // HTML-теги, набранные вручную
+  if (/<\/?(b|i|u|s|a|code|pre|blockquote|tg-spoiler)[\s>]/i.test(raw) && !entities.some(e => e.type !== 'url')) {
+    if (msg.text) return { method: 'sendMessage', params: { text: raw, parse_mode: 'HTML' } };
+    if (msg.photo) return { method: 'sendPhoto', params: { photo: msg.photo.at(-1).file_id, caption: raw, parse_mode: 'HTML' } };
+    if (msg.video) return { method: 'sendVideo', params: { video: msg.video.file_id, caption: raw, parse_mode: 'HTML' } };
+  }
+  // copyMessage сохраняет форматирование Telegram и любые вложения
+  return { method: 'copyMessage', params: { from_chat_id: msg.chat.id, message_id: msg.message_id } };
+}
+
+async function showPreview(env, chatId, state) {
+  const res = await tg(env, state.method, { chat_id: chatId, ...state.params, reply_markup: state.markup });
+  if (!res.ok) {
+    await env.WITHDRAWALS.delete('bc_state');
+    return tg(env, 'sendMessage', { chat_id: chatId, text: `Telegram не принял сообщение: ${res.description}\nНачните заново: /admin` });
+  }
+  state.step = 'confirm';
+  await env.WITHDRAWALS.put('bc_state', JSON.stringify(state), { expirationTtl: 3600 });
+  await tg(env, 'sendMessage', { chat_id: chatId, text: 'Выше превью. Отправить всем?', reply_markup: { inline_keyboard: [[{ text: '✅ Отправить', callback_data: 'bc_send' }], cancelRow] } });
+}
+
+async function queueBroadcast(env, job) {
+  if (await env.WITHDRAWALS.get('bc_queue')) return null;
+  const ids = [];
+  let cursor;
+  do {
+    const list = await env.WITHDRAWALS.list({ prefix: 'tg_user:', cursor });
+    ids.push(...list.keys.map(k => k.name.slice('tg_user:'.length)));
+    cursor = list.list_complete ? null : list.cursor;
+  } while (cursor);
+  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({ ...job, ids, pos: 0, sent: 0, failed: 0 }));
+  return ids.length;
+}
+
+// Отправляет одну порцию; остальное досылает Cron каждую минуту
+async function processQueue(env) {
+  const raw = await env.WITHDRAWALS.get('bc_queue');
+  if (!raw) return { sent: 0, failed: 0 };
+  const q = JSON.parse(raw);
+  const end = Math.min(q.ids.length, q.pos + (Number(env.BROADCAST_BATCH) || 20));
+  while (q.pos < end) {
+    const res = await tg(env, q.method, { chat_id: q.ids[q.pos], ...q.params, reply_markup: q.markup });
+    if (res.error_code === 429) break;
+    res.ok ? q.sent++ : q.failed++;
+    q.pos++;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  if (q.pos >= q.ids.length) {
+    await env.WITHDRAWALS.delete('bc_queue');
+    if (env.ADMIN_ID) await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, text: `✅ Рассылка завершена.\nОтправлено: ${q.sent}\nОшибок: ${q.failed}` });
+  } else {
+    await env.WITHDRAWALS.put('bc_queue', JSON.stringify(q));
+  }
+  return q;
+}
+
+async function handleUpdate(env, update) {
+  const cb = update.callback_query;
+  const msg = update.message;
+  const from = cb?.from || msg?.from;
+  const chat = cb?.message?.chat || msg?.chat;
+  if (!from || !chat || chat.type !== 'private') return;
+  const chatId = String(chat.id);
+  const isAdmin = String(from.id) === String(env.ADMIN_ID);
+  const say = (text, keyboard) => tg(env, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', reply_markup: keyboard && { inline_keyboard: keyboard } });
+  const stateRaw = isAdmin ? await env.WITHDRAWALS.get('bc_state') : null;
+  const state = stateRaw ? JSON.parse(stateRaw) : null;
+
+  if (cb) {
+    await tg(env, 'answerCallbackQuery', { callback_query_id: cb.id });
+    if (!isAdmin) return;
+    if (cb.data === 'bc_new') {
+      await env.WITHDRAWALS.put('bc_state', JSON.stringify({ step: 'content' }), { expirationTtl: 3600 });
+      return say('Пришлите пост одним сообщением: текст, фото, видео или GIF с подписью.\nФорматирование делайте средствами Telegram.', [cancelRow]);
+    }
+    if (cb.data === 'bc_cancel') { await env.WITHDRAWALS.delete('bc_state'); return say('Рассылка отменена.'); }
+    if (cb.data === 'bc_nobtn' && state?.step === 'buttons') return showPreview(env, chatId, state);
+    if (cb.data === 'bc_send' && state?.step === 'confirm') {
+      await env.WITHDRAWALS.delete('bc_state');
+      const total = await queueBroadcast(env, { method: state.method, params: state.params, markup: state.markup });
+      if (total === null) return say('Предыдущая рассылка ещё идёт. Дождитесь её окончания.');
+      await say(`🚀 Начинаю рассылку. Получателей: ${total}`);
+      return processQueue(env);
+    }
+    return;
+  }
+
+  const command = (msg.text || '').split(/[\s@]/)[0];
+  if (command === '/start') return handleStart(env, msg);
+  if (command === '/id') return say(`Ваш ID: <code>${from.id}</code>`);
+  if (command === '/admin') {
+    if (!isAdmin) return say('⛔ У вас нет доступа.');
+    return say('<b>Админ-панель</b>', [[{ text: '📣 Создать рассылку', callback_data: 'bc_new' }]]);
+  }
+  if (!state || command.startsWith('/')) return;
+
+  if (state.step === 'content') {
+    if (msg.media_group_id) return say('Альбомы не поддерживаются. Пришлите одно фото или видео.', [cancelRow]);
+    await env.WITHDRAWALS.put('bc_state', JSON.stringify({ step: 'buttons', ...buildContent(msg) }), { expirationTtl: 3600 });
+    return say('Теперь кнопки, по одной строке на ряд:\n\n<code>Открыть сайт - https://server-invest.ru\nКанал - https://t.me/channel | Помощь - https://t.me/serverinvestsupp_bot</code>\n\nЗнак | ставит кнопки в один ряд.', [[{ text: 'Без кнопок', callback_data: 'bc_nobtn' }], cancelRow]);
+  }
+  if (state.step === 'buttons') {
+    const markup = parseButtons(msg.text || '');
+    if (!markup) return say('Не понял формат. Пример: <code>Сайт - https://server-invest.ru</code>', [cancelRow]);
+    return showPreview(env, chatId, { ...state, markup });
+  }
+}
+
+// Проверка подписи Telegram WebApp
+async function verifyInitData(env, initData) {
+  const params = new URLSearchParams(initData);
+  const hash = params.get('hash');
+  params.delete('hash');
+  const check = [...params].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+  const enc = new TextEncoder();
+  const sign = async (key, data) => crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), enc.encode(data));
+  const secret = await sign(enc.encode('WebAppData'), env.BOT_TOKEN);
+  const hex = [...new Uint8Array(await sign(secret, check))].map(b => b.toString(16).padStart(2, '0')).join('');
+  return hex === hash && Date.now() / 1000 - Number(params.get('auth_date')) < 86400;
+}
+
+async function getSessionUser(env, request) {
+  const token = getToken(request);
+  if (!token) return null;
+  const s = await env.WITHDRAWALS.get(`session:${token}`);
+  if (!s) return null;
+  const u = await env.WITHDRAWALS.get(`user:${JSON.parse(s).username.toLowerCase()}`);
+  return u ? JSON.parse(u) : null;
 }
