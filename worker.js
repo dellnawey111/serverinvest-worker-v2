@@ -29,6 +29,8 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
 
     try {
+      if (!env.WITHDRAWALS) return json({ error: 'Не подключено хранилище: добавьте KV binding с именем WITHDRAWALS в настройках воркера' }, 500);
+
       // БОТ
       if (path === '/webhook' && request.method === 'POST') {
         if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('Forbidden', { status: 403 });
@@ -464,6 +466,36 @@ export default {
             await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           }
         }
+        return json({ ok: true });
+      }
+
+      // БАЛАНС И СЕРВЕРЫ ИЗ АДМИНКИ
+      if (path === '/api/admin/balance' && request.method === 'POST') {
+        const { username, amount, comment } = await request.json();
+        if (!username || !Number.isFinite(Number(amount))) return json({ error: 'Неверные данные' }, 400);
+        const ok = await creditUser(env, username, Number(amount), comment || 'Корректировка');
+        return ok ? json({ ok: true }) : json({ error: 'Пользователь не найден' }, 404);
+      }
+
+      if ((path === '/api/admin/server/create' || path === '/api/admin/server/toggle') && request.method === 'POST') {
+        const { username, modelId, serverId, status } = await request.json();
+        const userKey = `user:${String(username || '').trim().toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(raw);
+        user.servers = user.servers || [];
+        const statuses = { rented: 'Арендован', free: 'Свободен', maintenance: 'ТО' };
+        if (path.endsWith('create')) {
+          const model = SERVER_CATALOG[modelId];
+          if (!model) return json({ error: 'Модель не найдена' }, 400);
+          user.servers.push({ id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: model.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: statuses.rented, createdAt: Date.now() });
+        } else {
+          const server = user.servers.find(x => String(x.id) === String(serverId));
+          if (!server || !statuses[status]) return json({ error: 'Сервер не найден' }, 404);
+          server.status = status;
+          server.statusText = statuses[status];
+        }
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         return json({ ok: true });
       }
 
