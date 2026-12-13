@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (Final Clean Version)
+// CLOUDFLARE WORKER — ServerInvest API (Final Full Version)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -9,13 +9,18 @@ const CORS_HEADERS = {
   'Access-Control-Max-Age': '86400',
 };
 
+// Обновленный каталог (без Lite, с Colossus и Leviathan)
 const SERVER_CATALOG = {
-  lite: { id: 'lite', name: 'Lite', specs: '3 vCore / 6 GB / 80 GB', price: 2300, dailyIncome: 72, monthlyIncome: 2160, paybackDays: 32 },
   standart: { id: 'standart', name: 'Standart', specs: '4 vCore / 8 GB / 100 GB', price: 3500, dailyIncome: 93, monthlyIncome: 2790, paybackDays: 38 },
   business: { id: 'business', name: 'Business', specs: '8 vCore / 16 GB / 200 GB', price: 7500, dailyIncome: 193, monthlyIncome: 5790, paybackDays: 39 },
   ultra: { id: 'ultra', name: 'Ultra', specs: '24 vCore / 64 GB / 1 TB', price: 28000, dailyIncome: 620, monthlyIncome: 18600, paybackDays: 45 },
   titan: { id: 'titan', name: 'Titan', specs: '48 vCore / 128 GB / 2 TB', price: 56000, dailyIncome: 1180, monthlyIncome: 35400, paybackDays: 47 },
+  colossus: { id: 'colossus', name: 'Colossus', specs: '96 vCore / 256 GB / 4 TB', price: 112000, dailyIncome: 2300, monthlyIncome: 69000, paybackDays: 49 },
+  leviathan: { id: 'leviathan', name: 'Leviathan', specs: '192 vCore / 512 GB / 8 TB', price: 224000, dailyIncome: 4480, monthlyIncome: 134400, paybackDays: 50 },
 };
+
+const REFERRAL_BONUS = 150;
+const USDT_RATE = 83;
 
 export default {
   async fetch(request, env, ctx) {
@@ -26,7 +31,7 @@ export default {
 
     try {
       // ═══════════════════════════════════════════════════════════
-      // 1. АВТОРИЗАЦИЯ
+      // 1. АВТОРИЗАЦИЯ И ПРОФИЛЬ
       // ═══════════════════════════════════════════════════════════
       
       if (path === '/api/auth/login' && request.method === 'POST') {
@@ -99,8 +104,67 @@ export default {
         return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start' }, 404);
       }
 
+      if (path === '/api/user/change-password' && request.method === 'POST') {
+        const token = getToken(request);
+        if (!token) return json({ error: 'No token' }, 401);
+        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
+        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
+        
+        const session = JSON.parse(sessionRaw); 
+        const { oldPassword, newPassword } = await request.json();
+        if (newPassword.length < 6) return json({ error: 'Пароль минимум 6 символов' }, 400);
+        
+        const userKey = `user:${session.username.toLowerCase()}`; 
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'User not found' }, 404);
+        
+        const user = JSON.parse(raw); 
+        if (user.password !== oldPassword) return json({ error: 'Неверный текущий пароль' }, 401);
+        
+        user.password = newPassword; 
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        return json({ ok: true });
+      }
+
       // ═══════════════════════════════════════════════════════════
-      // 2. СЕРВЕРЫ
+      // 2. РЕФЕРАЛЬНАЯ СИСТЕМА
+      // ═══════════════════════════════════════════════════════════
+
+      if (path === '/api/user/referrals' && request.method === 'GET') {
+        const token = getToken(request);
+        if (!token) return json({ error: 'No token' }, 401);
+        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
+        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
+        
+        const session = JSON.parse(sessionRaw); 
+        const userKey = `user:${session.username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'User not found' }, 404);
+        
+        const user = JSON.parse(raw);
+        let refCode = user.refCode;
+        if (!refCode) { 
+          refCode = generateRefCode(user.username); 
+          user.refCode = refCode; 
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(user)); 
+        }
+        
+        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
+        const referrals = [];
+        for (const k of list.keys) { 
+          const uRaw = await env.WITHDRAWALS.get(k.name); 
+          if (uRaw) { 
+            const u = JSON.parse(uRaw); 
+            if (u.referredBy === refCode) referrals.push({ username: u.username, joinedAt: u.createdAt }); 
+          } 
+        }
+        
+        const totalEarned = referrals.length * REFERRAL_BONUS;
+        return json({ ok: true, refCode, link: `https://t.me/ServerInvestapp?start=ref_${refCode}`, referrals, totalReferrals: referrals.length, totalEarned });
+      }
+
+      // ═══════════════════════════════════════════════════════════
+      // 3. СЕРВЕРЫ И ЗАЯВКИ
       // ═══════════════════════════════════════════════════════════
       
       if (path === '/api/servers/catalog' && request.method === 'GET') {
@@ -121,8 +185,64 @@ export default {
         return json({ ok: true, servers: user.servers || [] });
       }
 
+      if (path === '/api/servers/request' && request.method === 'POST') {
+        const token = getToken(request);
+        if (!token) return json({ error: 'No token' }, 401);
+        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
+        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
+        
+        const session = JSON.parse(sessionRaw); 
+        const { modelId, username, comment } = await request.json();
+        const model = SERVER_CATALOG[modelId]; 
+        if (!model) return json({ error: 'Модель не найдена' }, 400);
+        
+        const requestId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        await env.WITHDRAWALS.put(`serverrequest:${requestId}`, JSON.stringify({
+          id: requestId, modelId: model.id, modelName: model.name, specs: model.specs, price: model.price,
+          username, userId: session.userId, clientUsername: session.username,
+          comment: comment || '', status: 'pending', createdAt: Date.now(),
+        }), { expirationTtl: 60 * 60 * 24 * 30 });
+        
+        return json({ ok: true, requestId });
+      }
+
       // ═══════════════════════════════════════════════════════════
-      // 3. ПЛАТЕЖИ
+      // 4. ВЫВОД СРЕДСТВ
+      // ═══════════════════════════════════════════════════════════
+
+      if (path === '/api/withdraw' && request.method === 'POST') {
+        const body = await request.json();
+        const { username, userId, amount, date } = body;
+        if (!username || !amount || !userId) return json({ error: 'Missing fields' }, 400);
+        
+        const withdrawalId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({
+          id: withdrawalId, username, userId, amount: Number(amount), date,
+          status: 'pending', createdAt: Date.now(),
+        }), { expirationTtl: 60 * 60 * 24 * 30 });
+        
+        return json({ ok: true, withdrawalId });
+      }
+
+      if (path === '/api/withdraw/list' && request.method === 'GET') {
+        const userId = url.searchParams.get('userId');
+        if (!userId) return json({ error: 'Missing userId' }, 400);
+        
+        const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' });
+        const result = [];
+        for (const key of list.keys) { 
+          const raw = await env.WITHDRAWALS.get(key.name); 
+          if (raw) { 
+            const item = JSON.parse(raw); 
+            if (String(item.userId) === String(userId)) result.push(item); 
+          } 
+        }
+        result.sort((a, b) => b.createdAt - a.createdAt);
+        return json({ ok: true, items: result });
+      }
+
+      // ═══════════════════════════════════════════════════════════
+      // 5. ПЛАТЕЖИ
       // ═══════════════════════════════════════════════════════════
       
       if (path === '/api/payments/cispay/create' && request.method === 'POST') {
@@ -203,7 +323,7 @@ export default {
         if (!userRaw) return json({ error: 'User not found' }, 404);
         const user = JSON.parse(userRaw);
 
-        const amountUsdt = (amountRub / 83).toFixed(2); // Упрощенный курс
+        const amountUsdt = (amountRub / USDT_RATE).toFixed(2);
 
         const cryptoRes = await fetch('https://pay.crypt.bot/api/createInvoice', {
           method: 'POST',
@@ -255,7 +375,7 @@ export default {
       }
 
       // ═══════════════════════════════════════════════════════════
-      // 4. ПРОМОКОДЫ И ТОП
+      // 6. ПРОМОКОДЫ И ТОП
       // ═══════════════════════════════════════════════════════════
       
       if (path === '/api/promo/activate' && request.method === 'POST') {
@@ -300,7 +420,7 @@ export default {
       }
 
       // ═══════════════════════════════════════════════════════════
-      // 5. АДМИНКА
+      // 7. АДМИНКА
       // ═══════════════════════════════════════════════════════════
       
       if (path === '/api/admin/login' && request.method === 'POST') {
@@ -380,6 +500,44 @@ export default {
         return json({ ok: true, promo });
       }
 
+      // Одобрение/Отклонение выводов
+      if (path === '/api/admin/withdrawals' && request.method === 'GET') {
+        const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' }); 
+        const result = [];
+        for (const key of list.keys) { 
+          const raw = await env.WITHDRAWALS.get(key.name); 
+          if (raw) result.push(JSON.parse(raw)); 
+        }
+        result.sort((a, b) => b.createdAt - a.createdAt); 
+        return json({ ok: true, items: result });
+      }
+
+      if (path === '/api/admin/withdrawals/process' && request.method === 'POST') {
+        const { withdrawalId, action } = await request.json();
+        if (!withdrawalId || !['approve', 'reject'].includes(action)) return json({ error: 'Invalid params' }, 400);
+        
+        const raw = await env.WITHDRAWALS.get(`withdraw:${withdrawalId}`);
+        if (!raw) return json({ error: 'Not found' }, 404);
+        
+        const w = JSON.parse(raw);
+        if (w.status !== 'pending') return json({ error: 'Already processed' }, 400);
+        
+        w.status = action === 'approve' ? 'approved' : 'rejected';
+        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify(w));
+        
+        if (action === 'approve') {
+          const userKey = `user:${w.username.toLowerCase()}`;
+          const userRaw = await env.WITHDRAWALS.get(userKey);
+          if (userRaw) {
+            const user = JSON.parse(userRaw);
+            user.balance = Math.max(0, (user.balance || 0) - w.amount);
+            await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          }
+        }
+        
+        return json({ ok: true });
+      }
+
       return json({ error: 'Not found', path }, 404);
     } catch (err) {
       console.error('Handler error:', err.message);
@@ -419,6 +577,10 @@ function sanitizeUser(user) {
   const copy = { ...user };
   delete copy.password;
   return copy;
+}
+
+function generateRefCode(username) {
+  return username.slice(0, 4).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
 }
 
 async function creditUser(env, username, amount, title) {
