@@ -47,7 +47,7 @@ export default {
         if (!env.BOT_TOKEN) return json({ ok: false, config });
         const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
-        const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, text: '✅ Бот подключён' }) : null;
+        const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Бот подключён` }) : null;
         return json({ ok: set.ok, config, webhook: info.result, adminMessage: test && (test.ok || test.description) });
       }
 
@@ -185,6 +185,8 @@ export default {
           username, userId: session.userId, clientUsername: session.username,
           comment: comment || '', status: 'pending', createdAt: Date.now(),
         }), { expirationTtl: 60 * 60 * 24 * 30 });
+        await notifyAdmin(env, `${pe('server')} <b>Новая заявка на сервер</b>\n\n${pe('user')} ${tgName(username)} (<code>${esc(session.username)}</code>)\n${pe('server')} ${model.name} · ${model.specs}\n${pe('sum')} Цена: <b>${model.price} ₽</b>`,
+          [[{ text: '✅ Одобрить', callback_data: `sr_ok:${requestId}` }, { text: '❌ Отклонить', callback_data: `sr_no:${requestId}` }]]);
         return json({ ok: true, requestId });
       }
 
@@ -194,12 +196,17 @@ export default {
         if (!user) return json({ error: 'Unauthorized' }, 401);
         const body = await request.json();
         const { date } = body;
+        const wallet = String(body.wallet || '').trim().slice(0, 120);
+        const network = String(body.network || 'USDT').slice(0, 10);
+        const tgUsername = user.telegramUsername || String(body.username || '').slice(0, 40);
+        if (!wallet) return json({ error: 'Укажите кошелёк' }, 400);
         const amount = Number(body.amount);
         const { username, id: userId } = user;
         if (!(amount > 0)) return json({ error: 'Неверная сумма' }, 400);
         if (amount > (Number(user.balance) || 0)) return json({ error: 'Недостаточно средств' }, 400);
         const withdrawalId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({ id: withdrawalId, username, userId, amount: Number(amount), date, status: 'pending', createdAt: Date.now() }), { expirationTtl: 60 * 60 * 24 * 30 });
+        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({ id: withdrawalId, username, userId, amount: Number(amount), wallet, network, tgUsername, date, status: 'pending', createdAt: Date.now() }), { expirationTtl: 60 * 60 * 24 * 30 });
+        await notifyAdmin(env, `${pe('money')} <b>Заявка на вывод</b>\n\n${pe('user')} ${tgName(tgUsername)} (<code>${esc(username)}</code>)\n${pe('sum')} Сумма: <b>${amount} ₽</b>\n${pe('globe')} Сеть: ${esc(network)}\n${pe('key')} Кошелёк: <code>${esc(wallet)}</code>`);
         return json({ ok: true, withdrawalId });
       }
 
@@ -504,6 +511,36 @@ export default {
         return json({ ok: true });
       }
 
+      // ПРОМОКОДЫ, ЗАЯВКИ, СООБЩЕНИЯ
+      if (path === '/api/admin/promos' && request.method === 'GET') return json({ ok: true, items: await listByPrefix(env, 'promo:') });
+
+      if (path === '/api/admin/promo' && request.method === 'DELETE') {
+        const id = url.searchParams.get('id');
+        const raw = await env.WITHDRAWALS.get(`promo:${id}`);
+        if (!raw) return json({ error: 'Промокод не найден' }, 404);
+        await env.WITHDRAWALS.delete(`promo_by_code:${JSON.parse(raw).code}`);
+        await env.WITHDRAWALS.delete(`promo:${id}`);
+        return json({ ok: true });
+      }
+
+      if (path === '/api/admin/server-requests' && request.method === 'GET') return json({ ok: true, items: await listByPrefix(env, 'serverrequest:') });
+
+      if (path === '/api/admin/server-requests/process' && request.method === 'POST') {
+        const { id, action } = await request.json();
+        if (!['approve', 'reject'].includes(action)) return json({ error: 'Invalid params' }, 400);
+        const res = await processServerRequest(env, id, action === 'approve');
+        return json(res, res.ok ? 200 : 400);
+      }
+
+      if (path === '/api/admin/message' && request.method === 'POST') {
+        const { username, text } = await request.json();
+        const raw = await env.WITHDRAWALS.get(`user:${String(username).toLowerCase()}`);
+        const chatId = raw && JSON.parse(raw).telegramChatId;
+        if (!chatId) return json({ error: 'У пользователя нет Telegram' }, 400);
+        const res = await tg(env, 'sendMessage', { chat_id: chatId, text: String(text) });
+        return res.ok ? json({ ok: true }) : json({ error: res.description }, 400);
+      }
+
       // РАССЫЛКА
       if (path === '/api/admin/broadcast' && request.method === 'POST') {
         const { text } = await request.json();
@@ -562,19 +599,19 @@ async function creditUser(env, username, amount, title) {
   user.transactions = user.transactions || [];
   user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, date: new Date().toLocaleString('ru-RU') });
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-  await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание');
+  await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
   return true;
 }
 
 // Сообщение об изменении баланса: пользователю и копия админу
-async function notifyBalance(env, user, delta, title) {
+async function notifyBalance(env, user, delta, title, source = title) {
   if (!delta || !env.BOT_TOKEN) return;
   const icon = delta > 0 ? emoji('5877307202888273539', '📥') : '📤';
   const text = `<b>${icon}${title}\n\n${emoji('5931409969613116639', '🛡')}Сумма: ${Math.abs(delta).toLocaleString('ru-RU')} ₽</b>`;
   try {
     if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
     if (env.ADMIN_ID && String(env.ADMIN_ID) !== String(user.telegramChatId)) {
-      await sendSafe(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${text}\nЛогин: <code>${esc(user.username)}</code>` });
+      await notifyAdmin(env, `${text}\n${pe('globe')} Откуда: ${esc(source)}\n${pe('user')} ${tgName(user.telegramUsername)} (<code>${esc(user.username)}</code>)`);
     }
   } catch (e) {
     console.error('notifyBalance:', e.message); // сбой уведомления не должен ломать платёж
@@ -671,7 +708,14 @@ async function ensureAccount(env, from, chatId) {
   const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
   if (linkRaw) {
     const raw = await env.WITHDRAWALS.get(`user:${JSON.parse(linkRaw).username.toLowerCase()}`);
-    if (raw) return { user: JSON.parse(raw), isNew: false };
+    if (raw) {
+      const user = JSON.parse(raw);
+      if (user.telegramUsername !== (from.username || '')) {
+        user.telegramUsername = from.username || '';
+        await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
+      }
+      return { user, isNew: false };
+    }
   }
   const base = from.username || `user_${chatId}`;
   let login;
@@ -713,10 +757,7 @@ async function handleStart(env, msg) {
   if (!photo.ok) await sendSafe(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: welcome.caption, reply_markup: welcome.reply_markup });
 
   if (isNew && env.ADMIN_ID) {
-    await tg(env, 'sendMessage', {
-      chat_id: env.ADMIN_ID, parse_mode: 'HTML',
-      text: `👤 <b>Новый пользователь!</b>\n\nЛогин: <code>${esc(user.username)}</code>\nTG: ${msg.from.username ? '@' + esc(msg.from.username) : 'без username'}\nID: <code>${chatId}</code>`,
-    });
+    await notifyAdmin(env, `${pe('user')} <b>Новый пользователь!</b>\n\n${pe('key')} Логин: <code>${esc(user.username)}</code>\n${pe('globe')} TG: ${tgName(msg.from.username)}\n${pe('sum')} ID в системе: <code>${user.id}</code>`);
   }
 }
 
@@ -789,7 +830,7 @@ async function processQueue(env) {
   }
   if (q.pos >= q.ids.length) {
     await env.WITHDRAWALS.delete('bc_queue');
-    if (env.ADMIN_ID) await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, text: `✅ Рассылка завершена.\nОтправлено: ${q.sent}\nОшибок: ${q.failed}` });
+    if (env.ADMIN_ID) await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Рассылка завершена.\nОтправлено: ${q.sent}\nОшибок: ${q.failed}` });
   } else {
     await env.WITHDRAWALS.put('bc_queue', JSON.stringify(q));
   }
@@ -811,6 +852,13 @@ async function handleUpdate(env, update) {
   if (cb) {
     await tg(env, 'answerCallbackQuery', { callback_query_id: cb.id });
     if (!isAdmin) return;
+    if (cb.data.startsWith('sr_')) {
+      const [action, id] = cb.data.split(':');
+      const res = await processServerRequest(env, id, action === 'sr_ok');
+      if (!res.ok) return say(esc(res.error));
+      await tg(env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+      return say(action === 'sr_ok' ? `${pe('ok')} Заявка одобрена` : 'Заявка отклонена');
+    }
     if (cb.data === 'bc_new') {
       await env.WITHDRAWALS.put('bc_state', JSON.stringify({ step: 'content' }), { expirationTtl: 3600 });
       return say('Пришлите пост одним сообщением: текст, фото, видео или GIF с подписью.\nФорматирование делайте средствами Telegram.', [cancelRow]);
@@ -846,6 +894,54 @@ async function handleUpdate(env, update) {
     if (!markup) return say('Не понял формат. Пример: <code>Сайт - https://server-invest.ru</code>', [cancelRow]);
     return showPreview(env, chatId, { ...state, markup });
   }
+}
+
+// ── Уведомления админу ─────────────────────────────────────
+const PE = {
+  user: ['5879770735999717115', '👤'], ok: ['5312326644764018054', '✅'], money: ['5811989245761426317', '💰'],
+  server: ['5931415565955503486', '🖥'], in: ['5877307202888273539', '📥'], sum: ['5931409969613116639', '🛡'],
+  key: ['6005570495603282482', '🔑'], date: ['5987929428536075624', '📅'], globe: ['5879585266426973039', '🌐'],
+};
+const pe = k => emoji(...PE[k]);
+const tgName = name => name && !/^user_\d+$/.test(name) ? '@' + esc(String(name).replace(/^@/, '')) : 'без username';
+
+async function notifyAdmin(env, text, keyboard) {
+  if (!env.ADMIN_ID || !env.BOT_TOKEN) return;
+  try {
+    await sendSafe(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text, ...(keyboard && { reply_markup: { inline_keyboard: keyboard } }) });
+  } catch (e) { console.error('notifyAdmin:', e.message); }
+}
+
+async function processServerRequest(env, id, approve) {
+  const key = `serverrequest:${id}`;
+  const raw = await env.WITHDRAWALS.get(key);
+  if (!raw) return { error: 'Заявка не найдена' };
+  const r = JSON.parse(raw);
+  if (r.status !== 'pending') return { error: 'Заявка уже обработана' };
+  const userKey = `user:${r.clientUsername.toLowerCase()}`;
+  const userRaw = await env.WITHDRAWALS.get(userKey);
+  if (!userRaw) return { error: 'Пользователь не найден' };
+  const user = JSON.parse(userRaw);
+  if (approve) {
+    const model = SERVER_CATALOG[r.modelId];
+    if ((Number(user.balance) || 0) < r.price) return { error: `Недостаточно средств: баланс ${user.balance || 0} ₽, цена ${r.price} ₽` };
+    user.balance = Math.round((user.balance - r.price) * 100) / 100;
+    user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: r.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
+    user.transactions = [...(user.transactions || []), { title: `Покупка сервера ${model.name}`, amount: r.price, positive: false, date: new Date().toLocaleString('ru-RU') }];
+    await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+  }
+  r.status = approve ? 'approved' : 'rejected';
+  await env.WITHDRAWALS.put(key, JSON.stringify(r), { expirationTtl: 60 * 60 * 24 * 30 });
+  if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML',
+    text: approve ? `${pe('ok')} <b>Заявка одобрена.</b> Сервер ${esc(r.modelName)} выдан, списано ${r.price} ₽.` : `<b>Заявка на сервер ${esc(r.modelName)} отклонена.</b>` });
+  return { ok: true };
+}
+
+async function listByPrefix(env, prefix) {
+  const list = await env.WITHDRAWALS.list({ prefix });
+  const items = [];
+  for (const k of list.keys) { const raw = await env.WITHDRAWALS.get(k.name); if (raw) items.push(JSON.parse(raw)); }
+  return items.sort((a, b) => b.createdAt - a.createdAt);
 }
 
 // Проверка подписи Telegram WebApp
