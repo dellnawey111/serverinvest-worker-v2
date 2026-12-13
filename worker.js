@@ -352,6 +352,7 @@ export default {
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         promo.usedCount = (promo.usedCount || 0) + 1;
         await env.WITHDRAWALS.put(`promo:${promoIdRaw}`, JSON.stringify(promo));
+        await notifyBalance(env, user, amount, 'Промокод');
         return json({ ok: true, amount, balance: user.balance });
       }
 
@@ -389,9 +390,12 @@ export default {
         const existing = await env.WITHDRAWALS.get(userKey);
         if (existing) {
           const user = JSON.parse(existing);
+          const before = Number(user.balance) || 0;
           if (password) user.password = password;
           if (balance !== undefined) user.balance = Number(balance);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          const delta = Math.round(((Number(user.balance) || 0) - before) * 100) / 100;
+          await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
           return json({ ok: true, user: sanitizeUser(user) });
         } else {
           const newUser = { id: id || Date.now(), username, password, balance: Number(balance) || 0, transactions: [], servers: [], createdAt: Date.now() };
@@ -464,6 +468,7 @@ export default {
             const user = JSON.parse(userRaw);
             user.balance = Math.max(0, (user.balance || 0) - w.amount);
             await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+            await notifyBalance(env, user, -Number(w.amount), 'Вывод средств');
           }
         }
         return json({ ok: true });
@@ -557,7 +562,23 @@ async function creditUser(env, username, amount, title) {
   user.transactions = user.transactions || [];
   user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, date: new Date().toLocaleString('ru-RU') });
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+  await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание');
   return true;
+}
+
+// Сообщение об изменении баланса: пользователю и копия админу
+async function notifyBalance(env, user, delta, title) {
+  if (!delta || !env.BOT_TOKEN) return;
+  const icon = delta > 0 ? emoji('5877307202888273539', '📥') : '📤';
+  const text = `<b>${icon}${title}\n\n${emoji('5931409969613116639', '🛡')}Сумма: ${Math.abs(delta).toLocaleString('ru-RU')} ₽</b>`;
+  try {
+    if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
+    if (env.ADMIN_ID && String(env.ADMIN_ID) !== String(user.telegramChatId)) {
+      await sendSafe(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${text}\nЛогин: <code>${esc(user.username)}</code>` });
+    }
+  } catch (e) {
+    console.error('notifyBalance:', e.message); // сбой уведомления не должен ломать платёж
+  }
 }
 
 async function hmacHex(secret, data) {
