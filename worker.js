@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (v3: конкурс + рефералка 50₽ + ручной топ)
+// CLOUDFLARE WORKER — ServerInvest API (v3.1: конкурс + рефералка 50₽ + ручной топ)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -61,7 +61,15 @@ export default {
 
       if (path === '/setup') {
         if (!env.ADMIN_PASSWORD || url.searchParams.get('key') !== env.ADMIN_PASSWORD) return json({ error: 'Forbidden' }, 403);
-        const config = { BOT_TOKEN: !!env.BOT_TOKEN, ADMIN_ID: !!env.ADMIN_ID, KV_WITHDRAWALS: !!env.WITHDRAWALS };
+        const config = {
+          BOT_TOKEN: !!env.BOT_TOKEN,
+          ADMIN_ID: !!env.ADMIN_ID,
+          ADMIN_LOGIN: !!env.ADMIN_LOGIN,
+          ADMIN_PASSWORD: !!env.ADMIN_PASSWORD,
+          KV_WITHDRAWALS: !!env.WITHDRAWALS,
+          CISPAY: !!(env.CISPAY_SHOP_ID && env.CISPAY_API_KEY),
+          CRYPTO_PAY: !!env.CRYPTO_PAY_TOKEN,
+        };
         if (!env.BOT_TOKEN) return json({ ok: false, config });
         const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
@@ -388,7 +396,7 @@ export default {
         return json({ ok: true, amount, balance: user.balance });
       }
 
-      // ── КОНКУРС (публичный лидерборд с ручными местами) ──
+      // ── КОНКУРС ──
       if (path === '/api/contest/leaderboard' && request.method === 'GET') {
         const realUsers = await listByPrefix(env, 'user:');
         const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
@@ -422,7 +430,6 @@ export default {
           });
         }
 
-        // расстановка по слотам с учётом ручных мест
         const ranked = assignPlaces(entries);
         const top = ranked.slice(0, 10);
 
@@ -455,8 +462,18 @@ export default {
 
       // ── АДМИНКА ──
       if (path === '/api/admin/login' && request.method === 'POST') {
-        const { login, password } = await request.json();
-        if (login === env.ADMIN_LOGIN && password === env.ADMIN_PASSWORD) {
+        const body = await request.json().catch(() => ({}));
+        const login = String(body.login || '').trim();
+        const password = String(body.password || '').trim();
+
+        const expectedLogin = String(env.ADMIN_LOGIN || 'admin').trim();
+        const expectedPass = String(env.ADMIN_PASSWORD || '').trim();
+
+        if (!expectedPass) {
+          return json({ error: 'ADMIN_PASSWORD не задан в переменных окружения воркера' }, 500);
+        }
+
+        if (login.toLowerCase() === expectedLogin.toLowerCase() && password === expectedPass) {
           const token = 'adm_' + crypto.randomUUID();
           await env.WITHDRAWALS.put(`admin_session:${token}`, '1', { expirationTtl: 60 * 60 * 24 });
           return json({ ok: true, token });
@@ -511,7 +528,6 @@ export default {
         return json({ ok: true });
       }
 
-      // ручное место в топе для реального/созданного пользователя
       if (path === '/api/admin/user/top-place' && request.method === 'POST') {
         const { username, place } = await request.json();
         if (!username) return json({ error: 'Неверный логин' }, 400);
@@ -524,7 +540,6 @@ export default {
         return json({ ok: true });
       }
 
-      // демо-участники конкурса
       if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
         const raw = await env.WITHDRAWALS.get('contest_fake');
         return json({ ok: true, items: raw ? JSON.parse(raw) : [] });
@@ -801,13 +816,11 @@ async function countReferrals(env, refCode) {
   return count;
 }
 
-// ── РАССТАНОВКА ПО СЛОТАМ ──
 function assignPlaces(entries) {
   const total = entries.length;
   const used = new Set();
   const placed = new Array(total).fill(null);
 
-  // 1) ручные места — по возрастанию topPlace (при равенстве — по очкам)
   const manual = entries
     .filter(e => Number(e.topPlace) > 0)
     .sort((a, b) => (Number(a.topPlace) - Number(b.topPlace)) || ((b.points || 0) - (a.points || 0)));
@@ -820,8 +833,8 @@ function assignPlaces(entries) {
     if (used.has(p)) {
       let found = 0;
       for (let d = 1; d <= total; d++) {
-        if (p - d >= 1 && !used.has(p - d)) { found = p - d; break; } // сначала вверх
-        if (p + d <= total && !used.has(p + d)) { found = p + d; break; } // потом вниз
+        if (p - d >= 1 && !used.has(p - d)) { found = p - d; break; }
+        if (p + d <= total && !used.has(p + d)) { found = p + d; break; }
       }
       if (!found) continue;
       p = found;
@@ -830,7 +843,6 @@ function assignPlaces(entries) {
     placed[p - 1] = e;
   }
 
-  // 2) остальные — по очкам, рефералам, имени
   const rest = entries
     .filter(e => !(Number(e.topPlace) > 0))
     .sort((a, b) => {
@@ -860,7 +872,6 @@ async function creditUser(env, username, amount, title, silent = false) {
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   if (!silent) await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
 
-  // если это депозит реферала — начисляем пригласившему +5 очков (один раз)
   if (Number(amount) > 0) {
     const refCode = user.referredBy;
     if (refCode && !user.depositBonusGiven) {
@@ -1209,7 +1220,6 @@ async function handleUpdate(env, update) {
     return say('<b>Админ-панель</b>', [[{ text: '📣 Создать рассылку', callback_data: 'bc_new' }]]);
   }
 
-  // /gifts
   if (command === '/gifts') {
     const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
     if (!linkRaw) return say('Аккаунт не привязан. Напишите /start');
