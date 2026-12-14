@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (v3.1: конкурс + рефералка 50₽ + ручной топ)
+// CLOUDFLARE WORKER — ServerInvest API (v3.2: оптимизация KV list)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -173,8 +173,9 @@ export default {
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
         }
-        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
         const referrals = [];
+        // Используем один проход по list только для списка рефералов этого пользователя (без вложенных list)
+        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
         for (const k of list.keys) {
           const uRaw = await env.WITHDRAWALS.get(k.name);
           if (uRaw) {
@@ -398,6 +399,7 @@ export default {
 
       // ── КОНКУРС ──
       if (path === '/api/contest/leaderboard' && request.method === 'GET') {
+        // Один list для получения реальных пользователей, дальше работаем с их сохранёнными полями
         const realUsers = await listByPrefix(env, 'user:');
         const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
         const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
@@ -405,13 +407,11 @@ export default {
         const entries = [];
         for (const u of realUsers) {
           if (!u || !u.username) continue;
-          const name = userDisplayName(u);
-          const points = Number(u.contestPoints) || 0;
-          const refs = await countReferrals(env, u.refCode || '');
+          const refs = Number(u.referralCount) || 0;
           entries.push({
             id: u.id || u.username,
-            name,
-            points,
+            name: userDisplayName(u),
+            points: Number(u.contestPoints) || 0,
             refs,
             topPlace: Number(u.topPlace) || 0,
             isReal: true,
@@ -485,8 +485,7 @@ export default {
         const users = await listByPrefix(env, 'user:');
         const result = [];
         for (const u of users) {
-          const refs = await countReferrals(env, u.refCode || '');
-          result.push({ ...sanitizeUser(u), referralCount: refs });
+          result.push({ ...sanitizeUser(u), referralCount: Number(u.referralCount) || 0 });
         }
         result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         return json({ ok: true, users: result });
@@ -516,6 +515,7 @@ export default {
             displayName: displayName ? String(displayName).slice(0, 60) : '',
             contestPoints: Number(points) || 0,
             topPlace: Number(topPlace) || 0,
+            referralCount: 0,
           };
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
           return json({ ok: true, user: sanitizeUser(newUser) });
@@ -583,7 +583,7 @@ export default {
           entries.push({
             username: u.username, name: userDisplayName(u),
             points: Number(u.contestPoints) || 0,
-            refs: await countReferrals(env, u.refCode || ''),
+            refs: Number(u.referralCount) || 0,
             topPlace: Number(u.topPlace) || 0,
             isReal: true,
           });
@@ -804,16 +804,14 @@ function userDisplayName(u) {
   return u && u.username ? u.username : 'user';
 }
 
+// Без list(): берём счётчик из профиля владельца реф-кода
 async function countReferrals(env, refCode) {
   if (!refCode) return 0;
-  const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
-  let count = 0;
-  for (const k of list.keys) {
-    const raw = await env.WITHDRAWALS.get(k.name);
-    if (!raw) continue;
-    try { const u = JSON.parse(raw); if (u.referredBy === refCode) count++; } catch (e) {}
-  }
-  return count;
+  const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
+  if (!ownerUsername) return 0;
+  const raw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
+  if (!raw) return 0;
+  try { return Number(JSON.parse(raw).referralCount) || 0; } catch (e) { return 0; }
 }
 
 function assignPlaces(entries) {
@@ -1014,7 +1012,7 @@ async function ensureAccount(env, from, chatId) {
   const user = {
     id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
     telegramChatId: chatId, telegramUsername: from.username || '', telegramFirstName: from.first_name || '',
-    createdAt: Date.now(), refCode: generateRefCode(login), contestPoints: 0, topPlace: 0,
+    createdAt: Date.now(), refCode: generateRefCode(login), contestPoints: 0, topPlace: 0, referralCount: 0,
   };
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
   await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
@@ -1038,6 +1036,15 @@ async function handleStart(env, msg) {
 
       await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус', true);
       await bumpContestScore(env, ownerUsername, CONTEST.pointsPerRef);
+
+      // увеличиваем счётчик у пригласившего (без list)
+      const ownerRaw0 = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
+      if (ownerRaw0) {
+        const owner0 = JSON.parse(ownerRaw0);
+        owner0.referralCount = (Number(owner0.referralCount) || 0) + 1;
+        await env.WITHDRAWALS.put(`user:${ownerUsername.toLowerCase()}`, JSON.stringify(owner0));
+      }
+
       const totalRefs = await countReferrals(env, refCode);
 
       const ownerRaw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
@@ -1227,7 +1234,7 @@ async function handleUpdate(env, update) {
     const userRaw = await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`);
     if (!userRaw) return say('Аккаунт не найден. Напишите /start');
     const user = JSON.parse(userRaw);
-    const refs = await countReferrals(env, user.refCode || '');
+    const refs = Number(user.referralCount) || 0;
     const points = Number(user.contestPoints) || 0;
     const place = await getContestPlace(env, user);
     return sendSafe(env, 'sendMessage', {
@@ -1273,7 +1280,7 @@ async function getContestPlace(env, user) {
       username: u.username,
       name: userDisplayName(u),
       points: Number(u.contestPoints) || 0,
-      refs: await countReferrals(env, u.refCode || ''),
+      refs: Number(u.referralCount) || 0,
       topPlace: Number(u.topPlace) || 0,
       isReal: true,
     });
