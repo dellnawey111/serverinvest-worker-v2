@@ -422,20 +422,10 @@ export default {
           });
         }
 
-        // сортировка: сначала те, у кого задано ручное место (по возрастанию),
-        // затем остальные по очкам
-        entries.sort((a, b) => {
-          const ap = a.topPlace || 999999;
-          const bp = b.topPlace || 999999;
-          if (ap !== bp) return ap - bp;
-          if (b.points !== a.points) return b.points - a.points;
-          return String(a.name).localeCompare(String(b.name));
-        });
+        // расстановка по слотам с учётом ручных мест
+        const ranked = assignPlaces(entries);
+        const top = ranked.slice(0, 10);
 
-        // присваиваем места
-        entries.forEach((e, i) => { e.place = i + 1; });
-
-        const top = entries.slice(0, 10);
         let me = null;
         const token = getToken(request);
         if (token) {
@@ -445,7 +435,7 @@ export default {
             const userRaw = await env.WITHDRAWALS.get(`user:${s.username.toLowerCase()}`);
             if (userRaw) {
               const u = JSON.parse(userRaw);
-              me = entries.find(e => e.username && e.username.toLowerCase() === u.username.toLowerCase()) || null;
+              me = ranked.find(e => e.username && e.username.toLowerCase() === u.username.toLowerCase()) || null;
             }
           }
         }
@@ -578,22 +568,24 @@ export default {
           entries.push({
             username: u.username, name: userDisplayName(u),
             points: Number(u.contestPoints) || 0,
+            refs: await countReferrals(env, u.refCode || ''),
             topPlace: Number(u.topPlace) || 0,
             isReal: true,
           });
         }
         for (const f of fake) {
-          entries.push({ username: f.name, name: f.name, points: Number(f.points) || 0, topPlace: Number(f.topPlace) || 0, isReal: false });
+          entries.push({
+            username: f.name, name: f.name,
+            points: Number(f.points) || 0,
+            refs: Number(f.refs) || 0,
+            topPlace: Number(f.topPlace) || 0,
+            isReal: false,
+          });
         }
-        entries.sort((a, b) => {
-          const ap = a.topPlace || 999999;
-          const bp = b.topPlace || 999999;
-          if (ap !== bp) return ap - bp;
-          return b.points - a.points;
-        });
+        const ranked = assignPlaces(entries);
         const winners = [];
-        for (let i = 0; i < Math.min(entries.length, CONTEST.prizes.length); i++) {
-          const e = entries[i];
+        for (let i = 0; i < Math.min(ranked.length, CONTEST.prizes.length); i++) {
+          const e = ranked[i];
           const prize = CONTEST.prizes[i];
           if (!e.isReal) { winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points, fake: true }); continue; }
           if (prize.amount) {
@@ -807,6 +799,53 @@ async function countReferrals(env, refCode) {
     try { const u = JSON.parse(raw); if (u.referredBy === refCode) count++; } catch (e) {}
   }
   return count;
+}
+
+// ── РАССТАНОВКА ПО СЛОТАМ ──
+function assignPlaces(entries) {
+  const total = entries.length;
+  const used = new Set();
+  const placed = new Array(total).fill(null);
+
+  // 1) ручные места — по возрастанию topPlace (при равенстве — по очкам)
+  const manual = entries
+    .filter(e => Number(e.topPlace) > 0)
+    .sort((a, b) => (Number(a.topPlace) - Number(b.topPlace)) || ((b.points || 0) - (a.points || 0)));
+
+  for (const e of manual) {
+    let p = Math.floor(Number(e.topPlace));
+    if (p < 1) p = 1;
+    if (p > total) p = total;
+
+    if (used.has(p)) {
+      let found = 0;
+      for (let d = 1; d <= total; d++) {
+        if (p - d >= 1 && !used.has(p - d)) { found = p - d; break; } // сначала вверх
+        if (p + d <= total && !used.has(p + d)) { found = p + d; break; } // потом вниз
+      }
+      if (!found) continue;
+      p = found;
+    }
+    used.add(p);
+    placed[p - 1] = e;
+  }
+
+  // 2) остальные — по очкам, рефералам, имени
+  const rest = entries
+    .filter(e => !(Number(e.topPlace) > 0))
+    .sort((a, b) => {
+      if ((b.points || 0) !== (a.points || 0)) return (b.points || 0) - (a.points || 0);
+      if ((b.refs || 0) !== (a.refs || 0)) return (b.refs || 0) - (a.refs || 0);
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+
+  let ri = 0;
+  for (let i = 0; i < total; i++) {
+    if (!placed[i]) placed[i] = rest[ri++] || null;
+  }
+
+  placed.forEach((e, i) => { if (e) e.place = i + 1; });
+  return placed.filter(Boolean);
 }
 
 async function creditUser(env, username, amount, title, silent = false) {
@@ -1222,22 +1261,26 @@ async function getContestPlace(env, user) {
     if (!u || !u.username) continue;
     entries.push({
       username: u.username,
+      name: userDisplayName(u),
       points: Number(u.contestPoints) || 0,
+      refs: await countReferrals(env, u.refCode || ''),
       topPlace: Number(u.topPlace) || 0,
       isReal: true,
     });
   }
   for (const f of fake) {
-    entries.push({ username: f.name, points: Number(f.points) || 0, topPlace: Number(f.topPlace) || 0, isReal: false });
+    entries.push({
+      username: f.name,
+      name: f.name,
+      points: Number(f.points) || 0,
+      refs: Number(f.refs) || 0,
+      topPlace: Number(f.topPlace) || 0,
+      isReal: false,
+    });
   }
-  entries.sort((a, b) => {
-    const ap = a.topPlace || 999999;
-    const bp = b.topPlace || 999999;
-    if (ap !== bp) return ap - bp;
-    return b.points - a.points;
-  });
-  const idx = entries.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
-  return idx === -1 ? '—' : idx + 1;
+  const ranked = assignPlaces(entries);
+  const idx = ranked.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
+  return idx === -1 ? '—' : ranked[idx].place;
 }
 
 // ── Уведомления админу ──
