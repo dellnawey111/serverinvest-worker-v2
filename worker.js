@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (v3.2: оптимизация KV list)
+// CLOUDFLARE WORKER — ServerInvest API (v3.4: кэш + миграция + ручные рефералы/очки)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -41,6 +41,12 @@ const CONTEST = {
     { place: 10, title: '1500 ₽ на баланс', amount: 1500 },
   ],
 };
+
+const CACHE_USERS_KEY = 'cache:users';
+const CACHE_USERS_TTL = 2 * 60 * 1000;
+
+const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
+const CACHE_LEADERBOARD_TTL = 5 * 60 * 1000;
 
 export default {
   async fetch(request, env, ctx) {
@@ -173,16 +179,10 @@ export default {
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
         }
-        const referrals = [];
-        // Используем один проход по list только для списка рефералов этого пользователя (без вложенных list)
-        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
-        for (const k of list.keys) {
-          const uRaw = await env.WITHDRAWALS.get(k.name);
-          if (uRaw) {
-            const u = JSON.parse(uRaw);
-            if (u.referredBy === refCode) referrals.push({ username: u.username, joinedAt: u.createdAt });
-          }
-        }
+        const users = await getCachedUsers(env);
+        const referrals = users
+          .filter(u => u.referredBy === refCode)
+          .map(u => ({ username: u.username, joinedAt: u.createdAt }));
         const totalEarned = referrals.length * REFERRAL_BONUS;
         return json({ ok: true, refCode, link: `https://t.me/serverinvestapp?start=ref_${refCode}`, referrals, totalReferrals: referrals.length, totalEarned });
       }
@@ -399,38 +399,46 @@ export default {
 
       // ── КОНКУРС ──
       if (path === '/api/contest/leaderboard' && request.method === 'GET') {
-        // Один list для получения реальных пользователей, дальше работаем с их сохранёнными полями
-        const realUsers = await listByPrefix(env, 'user:');
-        const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
-        const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-
-        const entries = [];
-        for (const u of realUsers) {
-          if (!u || !u.username) continue;
-          const refs = Number(u.referralCount) || 0;
-          entries.push({
-            id: u.id || u.username,
-            name: userDisplayName(u),
-            points: Number(u.contestPoints) || 0,
-            refs,
-            topPlace: Number(u.topPlace) || 0,
-            isReal: true,
-            username: u.username,
-          });
+        let ranked = null;
+        const cachedRaw = await env.WITHDRAWALS.get(CACHE_LEADERBOARD_KEY);
+        if (cachedRaw) {
+          try {
+            const c = JSON.parse(cachedRaw);
+            if (Date.now() - c.ts < CACHE_LEADERBOARD_TTL) ranked = c.ranked;
+          } catch (e) {}
         }
-        for (const f of fake) {
-          entries.push({
-            id: f.id,
-            name: f.name,
-            points: Number(f.points) || 0,
-            refs: Number(f.refs) || 0,
-            topPlace: Number(f.topPlace) || 0,
-            isReal: false,
-            username: f.name,
-          });
+        if (!ranked) {
+          const realUsers = await listByPrefix(env, 'user:');
+          const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+          const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+          const entries = [];
+          for (const u of realUsers) {
+            if (!u || !u.username) continue;
+            entries.push({
+              id: u.id || u.username,
+              name: userDisplayName(u),
+              points: Number(u.contestPoints) || 0,
+              refs: Number(u.referralCount) || 0,
+              topPlace: Number(u.topPlace) || 0,
+              isReal: true,
+              username: u.username,
+            });
+          }
+          for (const f of fake) {
+            entries.push({
+              id: f.id,
+              name: f.name,
+              points: Number(f.points) || 0,
+              refs: Number(f.refs) || 0,
+              topPlace: Number(f.topPlace) || 0,
+              isReal: false,
+              username: f.name,
+            });
+          }
+          ranked = assignPlaces(entries);
+          await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
         }
 
-        const ranked = assignPlaces(entries);
         const top = ranked.slice(0, 10);
 
         let me = null;
@@ -482,11 +490,8 @@ export default {
       }
 
       if (path === '/api/admin/users' && request.method === 'GET') {
-        const users = await listByPrefix(env, 'user:');
-        const result = [];
-        for (const u of users) {
-          result.push({ ...sanitizeUser(u), referralCount: Number(u.referralCount) || 0 });
-        }
+        const users = await getCachedUsers(env);
+        const result = users.map(u => ({ ...sanitizeUser(u), referralCount: Number(u.referralCount) || 0 }));
         result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         return json({ ok: true, users: result });
       }
@@ -503,7 +508,9 @@ export default {
           if (displayName !== undefined) user.displayName = String(displayName).slice(0, 60);
           if (points !== undefined) user.contestPoints = Number(points) || 0;
           if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
+          if (refs !== undefined) user.referralCount = Math.max(0, Number(refs) || 0);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await invalidateUsersCache(env);
           const delta = Math.round(((Number(user.balance) || 0) - before) * 100) / 100;
           if (delta) await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
           return json({ ok: true, user: sanitizeUser(user) });
@@ -515,9 +522,10 @@ export default {
             displayName: displayName ? String(displayName).slice(0, 60) : '',
             contestPoints: Number(points) || 0,
             topPlace: Number(topPlace) || 0,
-            referralCount: 0,
+            referralCount: Math.max(0, Number(refs) || 0),
           };
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
+          await invalidateUsersCache(env);
           return json({ ok: true, user: sanitizeUser(newUser) });
         }
       }
@@ -525,6 +533,7 @@ export default {
       if (path === '/api/admin/user' && request.method === 'DELETE') {
         const username = url.searchParams.get('username');
         await env.WITHDRAWALS.delete(`user:${username.toLowerCase()}`);
+        await invalidateUsersCache(env);
         return json({ ok: true });
       }
 
@@ -537,7 +546,29 @@ export default {
         const user = JSON.parse(raw);
         user.topPlace = Math.max(0, Number(place) || 0);
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
         return json({ ok: true });
+      }
+
+      if (path === '/api/admin/migrate-referrals' && request.method === 'POST') {
+        const users = await listByPrefix(env, 'user:');
+        const countsByRefCode = {};
+        for (const u of users) {
+          const rc = u.referredBy;
+          if (rc) countsByRefCode[rc] = (countsByRefCode[rc] || 0) + 1;
+        }
+        let updated = 0;
+        for (const u of users) {
+          const newCount = countsByRefCode[u.refCode] || 0;
+          const oldCount = Number(u.referralCount) || 0;
+          if (newCount !== oldCount) {
+            u.referralCount = newCount;
+            await env.WITHDRAWALS.put(`user:${u.username.toLowerCase()}`, JSON.stringify(u));
+            updated++;
+          }
+        }
+        await invalidateUsersCache(env);
+        return json({ ok: true, total: users.length, updated });
       }
 
       if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
@@ -561,6 +592,7 @@ export default {
         const idx = list.findIndex(x => x.id === item.id);
         if (idx !== -1) list[idx] = item; else list.push(item);
         await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
+        await invalidateUsersCache(env);
         return json({ ok: true, item });
       }
 
@@ -570,6 +602,7 @@ export default {
         let list = raw ? JSON.parse(raw) : [];
         list = list.filter(x => x.id !== id);
         await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
+        await invalidateUsersCache(env);
         return json({ ok: true });
       }
 
@@ -626,6 +659,7 @@ export default {
           winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points });
         }
         await env.WITHDRAWALS.put(`contest_result:${CONTEST.id}`, JSON.stringify({ finishedAt: Date.now(), winners }));
+        await invalidateUsersCache(env);
         return json({ ok: true, winners });
       }
 
@@ -687,6 +721,7 @@ export default {
             const user = JSON.parse(userRaw);
             user.balance = Math.max(0, (user.balance || 0) - w.amount);
             await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+            await invalidateUsersCache(env);
             await notifyBalance(env, user, -Number(w.amount), 'Вывод средств');
           }
         }
@@ -697,6 +732,7 @@ export default {
         const { username, amount, comment } = await request.json();
         if (!username || !Number.isFinite(Number(amount))) return json({ error: 'Неверные данные' }, 400);
         const ok = await creditUser(env, username, Number(amount), comment || 'Корректировка');
+        if (ok) await invalidateUsersCache(env);
         return ok ? json({ ok: true }) : json({ error: 'Пользователь не найден' }, 404);
       }
 
@@ -719,6 +755,7 @@ export default {
           server.statusText = statuses[status];
         }
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
         return json({ ok: true });
       }
 
@@ -804,7 +841,6 @@ function userDisplayName(u) {
   return u && u.username ? u.username : 'user';
 }
 
-// Без list(): берём счётчик из профиля владельца реф-кода
 async function countReferrals(env, refCode) {
   if (!refCode) return 0;
   const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
@@ -812,6 +848,31 @@ async function countReferrals(env, refCode) {
   const raw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
   if (!raw) return 0;
   try { return Number(JSON.parse(raw).referralCount) || 0; } catch (e) { return 0; }
+}
+
+async function getCachedUsers(env, force = false) {
+  if (!force) {
+    const cached = await env.WITHDRAWALS.get(CACHE_USERS_KEY, { type: 'json' });
+    if (cached && Date.now() - cached.ts < CACHE_USERS_TTL) {
+      return cached.items || [];
+    }
+  }
+  const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
+  const items = [];
+  for (const k of list.keys) {
+    const raw = await env.WITHDRAWALS.get(k.name);
+    if (raw) {
+      try { items.push(JSON.parse(raw)); } catch (e) {}
+    }
+  }
+  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  await env.WITHDRAWALS.put(CACHE_USERS_KEY, JSON.stringify({ ts: Date.now(), items }));
+  return items;
+}
+
+async function invalidateUsersCache(env) {
+  await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
+  await env.WITHDRAWALS.delete(CACHE_LEADERBOARD_KEY);
 }
 
 function assignPlaces(entries) {
@@ -902,6 +963,7 @@ async function bumpContestScore(env, username, delta) {
   const user = JSON.parse(raw);
   user.contestPoints = Math.round(((Number(user.contestPoints) || 0) + delta) * 100) / 100;
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+  await invalidateUsersCache(env);
 }
 
 async function notifyBalance(env, user, delta, title, source = title) {
@@ -958,6 +1020,7 @@ async function accrueDailyIncome(env) {
       });
     }
   }
+  await invalidateUsersCache(env);
   console.log("Начисление завершено.");
 }
 
@@ -1017,6 +1080,7 @@ async function ensureAccount(env, from, chatId) {
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
   await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
   await env.WITHDRAWALS.put(`refcode:${user.refCode}`, login);
+  await invalidateUsersCache(env);
   return { user, isNew: true };
 }
 
@@ -1037,13 +1101,13 @@ async function handleStart(env, msg) {
       await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус', true);
       await bumpContestScore(env, ownerUsername, CONTEST.pointsPerRef);
 
-      // увеличиваем счётчик у пригласившего (без list)
       const ownerRaw0 = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
       if (ownerRaw0) {
         const owner0 = JSON.parse(ownerRaw0);
         owner0.referralCount = (Number(owner0.referralCount) || 0) + 1;
         await env.WITHDRAWALS.put(`user:${ownerUsername.toLowerCase()}`, JSON.stringify(owner0));
       }
+      await invalidateUsersCache(env);
 
       const totalRefs = await countReferrals(env, refCode);
 
@@ -1270,32 +1334,43 @@ async function handleUpdate(env, update) {
 }
 
 async function getContestPlace(env, user) {
-  const realUsers = await listByPrefix(env, 'user:');
-  const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
-  const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-  const entries = [];
-  for (const u of realUsers) {
-    if (!u || !u.username) continue;
-    entries.push({
-      username: u.username,
-      name: userDisplayName(u),
-      points: Number(u.contestPoints) || 0,
-      refs: Number(u.referralCount) || 0,
-      topPlace: Number(u.topPlace) || 0,
-      isReal: true,
-    });
+  let ranked = null;
+  const cachedRaw = await env.WITHDRAWALS.get(CACHE_LEADERBOARD_KEY);
+  if (cachedRaw) {
+    try {
+      const c = JSON.parse(cachedRaw);
+      if (Date.now() - c.ts < CACHE_LEADERBOARD_TTL) ranked = c.ranked;
+    } catch (e) {}
   }
-  for (const f of fake) {
-    entries.push({
-      username: f.name,
-      name: f.name,
-      points: Number(f.points) || 0,
-      refs: Number(f.refs) || 0,
-      topPlace: Number(f.topPlace) || 0,
-      isReal: false,
-    });
+  if (!ranked) {
+    const realUsers = await listByPrefix(env, 'user:');
+    const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+    const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+    const entries = [];
+    for (const u of realUsers) {
+      if (!u || !u.username) continue;
+      entries.push({
+        username: u.username,
+        name: userDisplayName(u),
+        points: Number(u.contestPoints) || 0,
+        refs: Number(u.referralCount) || 0,
+        topPlace: Number(u.topPlace) || 0,
+        isReal: true,
+      });
+    }
+    for (const f of fake) {
+      entries.push({
+        username: f.name,
+        name: f.name,
+        points: Number(f.points) || 0,
+        refs: Number(f.refs) || 0,
+        topPlace: Number(f.topPlace) || 0,
+        isReal: false,
+      });
+    }
+    ranked = assignPlaces(entries);
+    await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
   }
-  const ranked = assignPlaces(entries);
   const idx = ranked.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
   return idx === -1 ? '—' : ranked[idx].place;
 }
@@ -1334,6 +1409,7 @@ async function processServerRequest(env, id, approve) {
     user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: r.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
     user.transactions = [...(user.transactions || []), { title: `Покупка сервера ${model.name}`, amount: r.price, positive: false, date: new Date().toLocaleString('ru-RU') }];
     await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+    await invalidateUsersCache(env);
   }
   r.status = approve ? 'approved' : 'rejected';
   await env.WITHDRAWALS.put(key, JSON.stringify(r), { expirationTtl: 60 * 60 * 24 * 30 });
