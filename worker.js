@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (Final Full Version v2)
+// CLOUDFLARE WORKER — ServerInvest API (v3: конкурс + рефералка 50₽ + ручной топ)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -18,8 +18,29 @@ const SERVER_CATALOG = {
   leviathan: { id: 'leviathan', name: 'Leviathan', specs: '192 vCore / 512 GB / 8 TB', price: 224000, dailyIncome: 4480, monthlyIncome: 134400, paybackDays: 50 },
 };
 
-const REFERRAL_BONUS = 150;
+const REFERRAL_BONUS = 50;
 const USDT_RATE = 83;
+
+const CONTEST = {
+  id: 'contest_2026_dec',
+  title: 'Сарафанное радио',
+  startAt: Date.parse('2026-12-15T00:00:00Z'),
+  endAt:   Date.parse('2026-12-25T23:59:59Z'),
+  pointsPerRef: 1,
+  pointsPerDeposit: 5,
+  prizes: [
+    { place: 1, title: 'Titan', modelId: 'titan' },
+    { place: 2, title: 'Ultra', modelId: 'ultra' },
+    { place: 3, title: 'Business', modelId: 'business' },
+    { place: 4, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 5, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 6, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 7, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 8, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 9, title: '1500 ₽ на баланс', amount: 1500 },
+    { place: 10, title: '1500 ₽ на баланс', amount: 1500 },
+  ],
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -31,7 +52,6 @@ export default {
     try {
       if (!env.WITHDRAWALS) return json({ error: 'Не подключено хранилище: добавьте KV binding с именем WITHDRAWALS в настройках воркера' }, 500);
 
-      // БОТ
       if (path === '/webhook' && request.method === 'POST') {
         if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('Forbidden', { status: 403 });
         const update = await request.json();
@@ -39,7 +59,6 @@ export default {
         return new Response('ok');
       }
 
-      // Подключение бота и диагностика: /setup?key=ADMIN_PASSWORD
       if (path === '/setup') {
         if (!env.ADMIN_PASSWORD || url.searchParams.get('key') !== env.ADMIN_PASSWORD) return json({ error: 'Forbidden' }, 403);
         const config = { BOT_TOKEN: !!env.BOT_TOKEN, ADMIN_ID: !!env.ADMIN_ID, KV_WITHDRAWALS: !!env.WITHDRAWALS };
@@ -53,13 +72,12 @@ export default {
         return json({ ok: set.ok, config, cispay, webhook: info.result, adminMessage: test && (test.ok || test.description) });
       }
 
-      // Все админские методы требуют токен из /api/admin/login
       if (path.startsWith('/api/admin/') && path !== '/api/admin/login') {
         const token = getToken(request);
         if (!token || !await env.WITHDRAWALS.get(`admin_session:${token}`)) return json({ error: 'Unauthorized' }, 401);
       }
 
-      // 1. АВТОРИЗАЦИЯ
+      // ── АВТОРИЗАЦИЯ ──
       if (path === '/api/auth/login' && request.method === 'POST') {
         const { username, password } = await request.json();
         if (!username || !password) return json({ error: 'Missing fields' }, 400);
@@ -129,7 +147,7 @@ export default {
         return json({ ok: true });
       }
 
-      // 2. РЕФЕРАЛЫ
+      // ── РЕФЕРАЛЫ ──
       if (path === '/api/user/referrals' && request.method === 'GET') {
         const token = getToken(request);
         if (!token) return json({ error: 'No token' }, 401);
@@ -160,7 +178,7 @@ export default {
         return json({ ok: true, refCode, link: `https://t.me/serverinvestapp?start=ref_${refCode}`, referrals, totalReferrals: referrals.length, totalEarned });
       }
 
-      // 3. СЕРВЕРЫ
+      // ── СЕРВЕРЫ ──
       if (path === '/api/servers/catalog' && request.method === 'GET') {
         return json({ ok: true, catalog: Object.values(SERVER_CATALOG) });
       }
@@ -197,7 +215,7 @@ export default {
         return json({ ok: true, requestId });
       }
 
-      // 4. ВЫВОД
+      // ── ВЫВОД ──
       if (path === '/api/withdraw' && request.method === 'POST') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
@@ -234,7 +252,7 @@ export default {
         return json({ ok: true, items: result });
       }
 
-      // 5. ПЛАТЕЖИ
+      // ── ПЛАТЕЖИ ──
       if (path === '/api/payments/cispay/create' && request.method === 'POST') {
         const token = getToken(request);
         if (!token) return json({ error: 'Unauthorized' }, 401);
@@ -339,7 +357,7 @@ export default {
         return json({ ok: true });
       }
 
-      // 6. ПРОМО И ТОП
+      // ── ПРОМО ──
       if (path === '/api/promo/activate' && request.method === 'POST') {
         const token = getToken(request);
         if (!token) return json({ error: 'Unauthorized' }, 401);
@@ -370,13 +388,82 @@ export default {
         return json({ ok: true, amount, balance: user.balance });
       }
 
-      if (path === '/api/top' && request.method === 'GET') {
-        const raw = await env.WITHDRAWALS.get('site_top_list');
-        const list = raw ? JSON.parse(raw) : [];
-        return json({ ok: true, users: list });
+      // ── КОНКУРС (публичный лидерборд с ручными местами) ──
+      if (path === '/api/contest/leaderboard' && request.method === 'GET') {
+        const realUsers = await listByPrefix(env, 'user:');
+        const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+        const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+
+        const entries = [];
+        for (const u of realUsers) {
+          if (!u || !u.username) continue;
+          const name = userDisplayName(u);
+          const points = Number(u.contestPoints) || 0;
+          const refs = await countReferrals(env, u.refCode || '');
+          entries.push({
+            id: u.id || u.username,
+            name,
+            points,
+            refs,
+            topPlace: Number(u.topPlace) || 0,
+            isReal: true,
+            username: u.username,
+          });
+        }
+        for (const f of fake) {
+          entries.push({
+            id: f.id,
+            name: f.name,
+            points: Number(f.points) || 0,
+            refs: Number(f.refs) || 0,
+            topPlace: Number(f.topPlace) || 0,
+            isReal: false,
+            username: f.name,
+          });
+        }
+
+        // сортировка: сначала те, у кого задано ручное место (по возрастанию),
+        // затем остальные по очкам
+        entries.sort((a, b) => {
+          const ap = a.topPlace || 999999;
+          const bp = b.topPlace || 999999;
+          if (ap !== bp) return ap - bp;
+          if (b.points !== a.points) return b.points - a.points;
+          return String(a.name).localeCompare(String(b.name));
+        });
+
+        // присваиваем места
+        entries.forEach((e, i) => { e.place = i + 1; });
+
+        const top = entries.slice(0, 10);
+        let me = null;
+        const token = getToken(request);
+        if (token) {
+          const sRaw = await env.WITHDRAWALS.get(`session:${token}`);
+          if (sRaw) {
+            const s = JSON.parse(sRaw);
+            const userRaw = await env.WITHDRAWALS.get(`user:${s.username.toLowerCase()}`);
+            if (userRaw) {
+              const u = JSON.parse(userRaw);
+              me = entries.find(e => e.username && e.username.toLowerCase() === u.username.toLowerCase()) || null;
+            }
+          }
+        }
+        return json({
+          ok: true,
+          contest: {
+            id: CONTEST.id, title: CONTEST.title,
+            startAt: CONTEST.startAt, endAt: CONTEST.endAt,
+            pointsPerRef: CONTEST.pointsPerRef,
+            pointsPerDeposit: CONTEST.pointsPerDeposit,
+            prizes: CONTEST.prizes,
+          },
+          users: top,
+          me,
+        });
       }
 
-      // 7. АДМИНКА
+      // ── АДМИНКА ──
       if (path === '/api/admin/login' && request.method === 'POST') {
         const { login, password } = await request.json();
         if (login === env.ADMIN_LOGIN && password === env.ADMIN_PASSWORD) {
@@ -388,18 +475,18 @@ export default {
       }
 
       if (path === '/api/admin/users' && request.method === 'GET') {
-        const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
-        const users = [];
-        for (const key of list.keys) {
-          const raw = await env.WITHDRAWALS.get(key.name);
-          if (raw) users.push(sanitizeUser(JSON.parse(raw)));
+        const users = await listByPrefix(env, 'user:');
+        const result = [];
+        for (const u of users) {
+          const refs = await countReferrals(env, u.refCode || '');
+          result.push({ ...sanitizeUser(u), referralCount: refs });
         }
-        users.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        return json({ ok: true, users });
+        result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        return json({ ok: true, users: result });
       }
 
       if (path === '/api/admin/user' && request.method === 'POST') {
-        const { username, password, balance, id } = await request.json();
+        const { username, password, balance, id, displayName, refs, points, topPlace } = await request.json();
         const userKey = `user:${username.toLowerCase()}`;
         const existing = await env.WITHDRAWALS.get(userKey);
         if (existing) {
@@ -407,12 +494,22 @@ export default {
           const before = Number(user.balance) || 0;
           if (password) user.password = password;
           if (balance !== undefined) user.balance = Number(balance);
+          if (displayName !== undefined) user.displayName = String(displayName).slice(0, 60);
+          if (points !== undefined) user.contestPoints = Number(points) || 0;
+          if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           const delta = Math.round(((Number(user.balance) || 0) - before) * 100) / 100;
-          await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
+          if (delta) await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
           return json({ ok: true, user: sanitizeUser(user) });
         } else {
-          const newUser = { id: id || Date.now(), username, password, balance: Number(balance) || 0, transactions: [], servers: [], createdAt: Date.now() };
+          const newUser = {
+            id: id || Date.now(), username, password,
+            balance: Number(balance) || 0, transactions: [], servers: [],
+            createdAt: Date.now(),
+            displayName: displayName ? String(displayName).slice(0, 60) : '',
+            contestPoints: Number(points) || 0,
+            topPlace: Number(topPlace) || 0,
+          };
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
           return json({ ok: true, user: sanitizeUser(newUser) });
         }
@@ -422,6 +519,107 @@ export default {
         const username = url.searchParams.get('username');
         await env.WITHDRAWALS.delete(`user:${username.toLowerCase()}`);
         return json({ ok: true });
+      }
+
+      // ручное место в топе для реального/созданного пользователя
+      if (path === '/api/admin/user/top-place' && request.method === 'POST') {
+        const { username, place } = await request.json();
+        if (!username) return json({ error: 'Неверный логин' }, 400);
+        const userKey = `user:${username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(raw);
+        user.topPlace = Math.max(0, Number(place) || 0);
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        return json({ ok: true });
+      }
+
+      // демо-участники конкурса
+      if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
+        const raw = await env.WITHDRAWALS.get('contest_fake');
+        return json({ ok: true, items: raw ? JSON.parse(raw) : [] });
+      }
+
+      if (path === '/api/admin/contest/fake/save' && request.method === 'POST') {
+        const { id, name, refs, points, topPlace } = await request.json();
+        if (!name) return json({ error: 'Введите имя' }, 400);
+        const raw = await env.WITHDRAWALS.get('contest_fake');
+        let list = raw ? JSON.parse(raw) : [];
+        const item = {
+          id: id || 'fake_' + Date.now(),
+          name: String(name).slice(0, 40),
+          refs: Math.max(0, Number(refs) || 0),
+          points: points !== undefined ? Math.max(0, Number(points) || 0) : Math.max(0, Number(refs) || 0),
+          topPlace: Math.max(0, Number(topPlace) || 0),
+          updatedAt: Date.now(),
+        };
+        const idx = list.findIndex(x => x.id === item.id);
+        if (idx !== -1) list[idx] = item; else list.push(item);
+        await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
+        return json({ ok: true, item });
+      }
+
+      if (path === '/api/admin/contest/fake/delete' && request.method === 'POST') {
+        const { id } = await request.json();
+        const raw = await env.WITHDRAWALS.get('contest_fake');
+        let list = raw ? JSON.parse(raw) : [];
+        list = list.filter(x => x.id !== id);
+        await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
+        return json({ ok: true });
+      }
+
+      if (path === '/api/admin/contest/finish' && request.method === 'POST') {
+        const realUsers = await listByPrefix(env, 'user:');
+        const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+        const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+        const entries = [];
+        for (const u of realUsers) {
+          if (!u || !u.username) continue;
+          entries.push({
+            username: u.username, name: userDisplayName(u),
+            points: Number(u.contestPoints) || 0,
+            topPlace: Number(u.topPlace) || 0,
+            isReal: true,
+          });
+        }
+        for (const f of fake) {
+          entries.push({ username: f.name, name: f.name, points: Number(f.points) || 0, topPlace: Number(f.topPlace) || 0, isReal: false });
+        }
+        entries.sort((a, b) => {
+          const ap = a.topPlace || 999999;
+          const bp = b.topPlace || 999999;
+          if (ap !== bp) return ap - bp;
+          return b.points - a.points;
+        });
+        const winners = [];
+        for (let i = 0; i < Math.min(entries.length, CONTEST.prizes.length); i++) {
+          const e = entries[i];
+          const prize = CONTEST.prizes[i];
+          if (!e.isReal) { winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points, fake: true }); continue; }
+          if (prize.amount) {
+            await creditUser(env, e.username, prize.amount, `Приз конкурса «${CONTEST.title}» — ${i + 1} место`);
+          } else if (prize.modelId) {
+            const model = SERVER_CATALOG[prize.modelId];
+            const userKey = `user:${e.username.toLowerCase()}`;
+            const userRaw = await env.WITHDRAWALS.get(userKey);
+            if (userRaw && model) {
+              const user = JSON.parse(userRaw);
+              user.servers = [...(user.servers || []), {
+                id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name,
+                specs: model.specs, price: model.price, dailyIncome: model.dailyIncome,
+                status: 'rented', statusText: 'Арендован', createdAt: Date.now(),
+              }];
+              await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+              if (user.telegramChatId) {
+                await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML',
+                  text: `${pe('ok')} <b>Поздравляем!</b> Вы заняли ${i + 1} место в конкурсе «${esc(CONTEST.title)}» и получаете сервер <b>${esc(model.name)}</b>.` });
+              }
+            }
+          }
+          winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points });
+        }
+        await env.WITHDRAWALS.put(`contest_result:${CONTEST.id}`, JSON.stringify({ finishedAt: Date.now(), winners }));
+        return json({ ok: true, winners });
       }
 
       if (path === '/api/admin/top/add' && request.method === 'POST') {
@@ -592,17 +790,70 @@ function generateRefCode(username) {
   return username.slice(0, 4).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
 }
 
-async function creditUser(env, username, amount, title) {
+function userDisplayName(u) {
+  if (u && u.displayName) return u.displayName;
+  if (u && u.telegramFirstName) return u.telegramFirstName;
+  if (u && u.telegramUsername) return '@' + u.telegramUsername;
+  return u && u.username ? u.username : 'user';
+}
+
+async function countReferrals(env, refCode) {
+  if (!refCode) return 0;
+  const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
+  let count = 0;
+  for (const k of list.keys) {
+    const raw = await env.WITHDRAWALS.get(k.name);
+    if (!raw) continue;
+    try { const u = JSON.parse(raw); if (u.referredBy === refCode) count++; } catch (e) {}
+  }
+  return count;
+}
+
+async function creditUser(env, username, amount, title, silent = false) {
   const userKey = `user:${username.toLowerCase()}`;
   const userRaw = await env.WITHDRAWALS.get(userKey);
   if (!userRaw) return false;
   const user = JSON.parse(userRaw);
-  user.balance = Math.round(((Number(user.balance) || 0) + Number(amount)) * 100) / 100;
+  const prevBalance = Number(user.balance) || 0;
+  user.balance = Math.round((prevBalance + Number(amount)) * 100) / 100;
   user.transactions = user.transactions || [];
   user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, date: new Date().toLocaleString('ru-RU') });
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-  await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
+  if (!silent) await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
+
+  // если это депозит реферала — начисляем пригласившему +5 очков (один раз)
+  if (Number(amount) > 0) {
+    const refCode = user.referredBy;
+    if (refCode && !user.depositBonusGiven) {
+      const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
+      if (ownerUsername && ownerUsername.toLowerCase() !== user.username.toLowerCase()) {
+        user.depositBonusGiven = true;
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await bumpContestScore(env, ownerUsername, CONTEST.pointsPerDeposit);
+        const ownerRaw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
+        if (ownerRaw) {
+          const owner = JSON.parse(ownerRaw);
+          if (owner.telegramChatId) {
+            await sendSafe(env, 'sendMessage', {
+              chat_id: owner.telegramChatId,
+              parse_mode: 'HTML',
+              text: `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>`
+            });
+          }
+        }
+      }
+    }
+  }
   return true;
+}
+
+async function bumpContestScore(env, username, delta) {
+  const userKey = `user:${String(username).toLowerCase()}`;
+  const raw = await env.WITHDRAWALS.get(userKey);
+  if (!raw) return;
+  const user = JSON.parse(raw);
+  user.contestPoints = Math.round(((Number(user.contestPoints) || 0) + delta) * 100) / 100;
+  await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
 }
 
 async function notifyBalance(env, user, delta, title, source = title) {
@@ -614,9 +865,7 @@ async function notifyBalance(env, user, delta, title, source = title) {
     if (env.ADMIN_ID && String(env.ADMIN_ID) !== String(user.telegramChatId)) {
       await notifyAdmin(env, `${text}\n${pe('globe')} Откуда: ${esc(source)}\n${pe('user')} ${tgName(user.telegramUsername)} (<code>${esc(user.username)}</code>)`);
     }
-  } catch (e) {
-    console.error('notifyBalance:', e.message);
-  }
+  } catch (e) { console.error('notifyBalance:', e.message); }
 }
 
 async function hmacHex(secret, data) {
@@ -631,27 +880,19 @@ async function accrueDailyIncome(env) {
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const now = new Date();
   const dateStr = now.toLocaleDateString('ru-RU');
-
   const E_MONEY = "5811989245761426317";
   const E_DATE = "5987929428536075624";
   const E_SERVER = "5931415565955503486";
   const E_INCOME = "5987880246865565644";
   const E_GIFT = "5985472565508838112";
-
   for (const key of list.keys) {
     const raw = await env.WITHDRAWALS.get(key.name);
     if (!raw) continue;
     const user = JSON.parse(raw);
     if (!user.telegramChatId) continue;
     if (!user.servers || user.servers.length === 0) continue;
-    let dailyIncome = 0;
-    let rentedCount = 0;
-    user.servers.forEach(s => {
-      if (s.status === 'rented') {
-        dailyIncome += Number(s.dailyIncome) || 0;
-        rentedCount++;
-      }
-    });
+    let dailyIncome = 0, rentedCount = 0;
+    user.servers.forEach(s => { if (s.status === 'rented') { dailyIncome += Number(s.dailyIncome) || 0; rentedCount++; } });
     if (dailyIncome > 0) {
       user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
       user.transactions = user.transactions || [];
@@ -664,8 +905,7 @@ async function accrueDailyIncome(env) {
         `<tg-emoji emoji-id="${E_INCOME}">📈</tg-emoji><b>Доход:</b> +${dailyIncome.toLocaleString('ru-RU')} ₽\n\n` +
         `<tg-emoji emoji-id="${E_GIFT}">🎁</tg-emoji><b>Ваш баланс:</b> ${user.balance.toLocaleString('ru-RU')} ₽`;
       await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: user.telegramChatId, text: message, parse_mode: 'HTML' })
       });
     }
@@ -676,7 +916,6 @@ async function accrueDailyIncome(env) {
 // ═══════════════════════════════════════════════════════════
 // TELEGRAM-БОТ
 // ═══════════════════════════════════════════════════════════
-
 const SITE_URL = 'https://server-invest.ru';
 const SUPPORT_URL = 'https://t.me/serverinvestsupp_bot';
 
@@ -710,10 +949,10 @@ async function ensureAccount(env, from, chatId) {
     const raw = await env.WITHDRAWALS.get(`user:${JSON.parse(linkRaw).username.toLowerCase()}`);
     if (raw) {
       const user = JSON.parse(raw);
-      if (user.telegramUsername !== (from.username || '')) {
-        user.telegramUsername = from.username || '';
-        await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
-      }
+      let changed = false;
+      if (user.telegramUsername !== (from.username || '')) { user.telegramUsername = from.username || ''; changed = true; }
+      if (user.telegramFirstName !== (from.first_name || '')) { user.telegramFirstName = from.first_name || ''; changed = true; }
+      if (changed) await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
       return { user, isNew: false };
     }
   }
@@ -724,7 +963,8 @@ async function ensureAccount(env, from, chatId) {
   const password = [...crypto.getRandomValues(new Uint8Array(8))].map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
   const user = {
     id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
-    telegramChatId: chatId, telegramUsername: from.username || '', createdAt: Date.now(), refCode: generateRefCode(login),
+    telegramChatId: chatId, telegramUsername: from.username || '', telegramFirstName: from.first_name || '',
+    createdAt: Date.now(), refCode: generateRefCode(login), contestPoints: 0, topPlace: 0,
   };
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
   await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
@@ -736,15 +976,35 @@ async function handleStart(env, msg) {
   const chatId = String(msg.chat.id);
   const { user, isNew } = await ensureAccount(env, msg.from, chatId);
 
-  // Привязка реферала по deep-link /start ref_CODE
   const payload = (msg.text || '').split(' ')[1] || '';
   if (isNew && payload.startsWith('ref_')) {
     const refCode = payload.slice(4).toUpperCase();
     const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
     if (ownerUsername && ownerUsername.toLowerCase() !== user.username.toLowerCase()) {
       user.referredBy = refCode;
+      user.referredByUsername = ownerUsername;
+      user.referredAt = Date.now();
       await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
-      await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус');
+
+      await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус', true);
+      await bumpContestScore(env, ownerUsername, CONTEST.pointsPerRef);
+      const totalRefs = await countReferrals(env, refCode);
+
+      const ownerRaw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
+      if (ownerRaw) {
+        const owner = JSON.parse(ownerRaw);
+        if (owner.telegramChatId) {
+          const refName = user.telegramUsername ? '@' + user.telegramUsername : (user.telegramFirstName || user.username);
+          await sendSafe(env, 'sendMessage', {
+            chat_id: owner.telegramChatId,
+            parse_mode: 'HTML',
+            text:
+              `${emoji('5890944389773005080', '💬')}<b>Пополнение: +${REFERRAL_BONUS}₽</b>\n\n` +
+              `${emoji('5877530150345641603', '👤')}<b>У вас новый реферал ${esc(refName)}</b>\n` +
+              `${emoji('5879770735999717115', '👤')}<b>Количество ваших рефералов: ${totalRefs}</b>`
+          });
+        }
+      }
     }
   }
 
@@ -774,7 +1034,7 @@ async function handleStart(env, msg) {
   }
 }
 
-// ── Рассылка ───────────────────────────────────────────────
+// ── Рассылка ──
 const cancelRow = [{ text: '❌ Отмена', callback_data: 'bc_cancel' }];
 
 function parseButtons(text) {
@@ -783,10 +1043,8 @@ function parseButtons(text) {
     const row = [];
     for (const part of line.split('|')) {
       const p = part.trim();
-      // формат 1: Текст - URL (старый)
       let m = p.match(/^(.+?)\s+[-–—]\s+((?:https?|tg):\/\/\S+)$/);
       if (m) { row.push({ text: m[1], url: m[2], style: 'primary' }); continue; }
-      // формат 2: Текст :: emoji_id :: URL
       m = p.match(/^(.+?)\s*::\s*(\d{10,20})\s*::\s*((?:https?|tg):\/\/\S+)$/);
       if (m) { row.push({ text: m[1], url: m[3], icon_custom_emoji_id: m[2], style: 'primary' }); continue; }
       return null;
@@ -822,12 +1080,9 @@ async function queueBroadcast(env, job) {
   const existing = await env.WITHDRAWALS.get('bc_queue');
   if (existing) {
     const q = JSON.parse(existing);
-    // авто-сброс зависшей очереди (позиция не двигалась > 10 мин)
     if (Date.now() - (q.updatedAt || 0) < 10 * 60 * 1000) return null;
     await env.WITHDRAWALS.delete('bc_queue');
   }
-
-  // только те, у кого есть привязанный аккаунт (нажал /start)
   const ids = [];
   let cursor;
   do {
@@ -839,14 +1094,11 @@ async function queueBroadcast(env, job) {
       try {
         const { username } = JSON.parse(linkRaw);
         if (await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`)) ids.push(chatId);
-      } catch (e) { /* битая запись — пропускаем */ }
+      } catch (e) {}
     }
     cursor = list.list_complete ? null : list.cursor;
   } while (cursor);
-
-  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({
-    ...job, ids, pos: 0, sent: 0, failed: 0, updatedAt: Date.now(),
-  }));
+  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({ ...job, ids, pos: 0, sent: 0, failed: 0, updatedAt: Date.now() }));
   return ids.length;
 }
 
@@ -855,15 +1107,13 @@ async function processQueue(env) {
   if (!raw) return { sent: 0, failed: 0 };
   const q = JSON.parse(raw);
   const end = Math.min(q.ids.length, q.pos + (Number(env.BROADCAST_BATCH) || 20));
-
   while (q.pos < end) {
     const res = await tg(env, q.method, { chat_id: q.ids[q.pos], ...q.params, reply_markup: q.markup });
-    if (res.error_code === 429) break; // флуд — досылаем позже
-    res.ok ? q.sent++ : q.failed++;    // 403/400 (удалён/заблокировал) — идём дальше
+    if (res.error_code === 429) break;
+    res.ok ? q.sent++ : q.failed++;
     q.pos++;
     await new Promise(r => setTimeout(r, 50));
   }
-
   q.updatedAt = Date.now();
   if (q.pos >= q.ids.length) {
     await env.WITHDRAWALS.delete('bc_queue');
@@ -919,6 +1169,28 @@ async function handleUpdate(env, update) {
     if (!isAdmin) return say('⛔ У вас нет доступа.');
     return say('<b>Админ-панель</b>', [[{ text: '📣 Создать рассылку', callback_data: 'bc_new' }]]);
   }
+
+  // /gifts
+  if (command === '/gifts') {
+    const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
+    if (!linkRaw) return say('Аккаунт не привязан. Напишите /start');
+    const username = JSON.parse(linkRaw).username;
+    const userRaw = await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`);
+    if (!userRaw) return say('Аккаунт не найден. Напишите /start');
+    const user = JSON.parse(userRaw);
+    const refs = await countReferrals(env, user.refCode || '');
+    const points = Number(user.contestPoints) || 0;
+    const place = await getContestPlace(env, user);
+    return sendSafe(env, 'sendMessage', {
+      chat_id: chatId, parse_mode: 'HTML',
+      text:
+        `${emoji('5976406997648548203', '🎁')}<b>GIFTS FROM SERVER INVEST </b>\n\n` +
+        `${emoji('5944970130554359187', '👥')}<b>Referral: ${refs}</b>\n` +
+        `${emoji('5874948844935974490', '⭐️')}<b>Points: ${points}</b>\n\n` +
+        `${emoji('5846008814129649022', '👥')}<b>Place in the top: ${place}</b>`
+    });
+  }
+
   if (!state || command.startsWith('/')) return;
 
   if (state.step === 'content') {
@@ -941,11 +1213,39 @@ async function handleUpdate(env, update) {
   }
 }
 
-// ── Уведомления админу ─────────────────────────────────────
+async function getContestPlace(env, user) {
+  const realUsers = await listByPrefix(env, 'user:');
+  const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+  const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+  const entries = [];
+  for (const u of realUsers) {
+    if (!u || !u.username) continue;
+    entries.push({
+      username: u.username,
+      points: Number(u.contestPoints) || 0,
+      topPlace: Number(u.topPlace) || 0,
+      isReal: true,
+    });
+  }
+  for (const f of fake) {
+    entries.push({ username: f.name, points: Number(f.points) || 0, topPlace: Number(f.topPlace) || 0, isReal: false });
+  }
+  entries.sort((a, b) => {
+    const ap = a.topPlace || 999999;
+    const bp = b.topPlace || 999999;
+    if (ap !== bp) return ap - bp;
+    return b.points - a.points;
+  });
+  const idx = entries.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
+  return idx === -1 ? '—' : idx + 1;
+}
+
+// ── Уведомления админу ──
 const PE = {
   user: ['5879770735999717115', '👤'], ok: ['5312326644764018054', '✅'], money: ['5811989245761426317', '💰'],
   server: ['5931415565955503486', '🖥'], in: ['5877307202888273539', '📥'], sum: ['5931409969613116639', '🛡'],
   key: ['6005570495603282482', '🔑'], date: ['5987929428536075624', '📅'], globe: ['5879585266426973039', '🌐'],
+  users: ['5879770735999717115', '👥'], trophy: ['5197288647275071607', '🏆'],
 };
 const pe = k => emoji(...PE[k]);
 const tgName = name => name && !/^user_\d+$/.test(name) ? '@' + esc(String(name).replace(/^@/, '')) : 'без username';
