@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (Final Full Version)
+// CLOUDFLARE WORKER — ServerInvest API (Final Full Version v2)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -35,7 +35,6 @@ export default {
       if (path === '/webhook' && request.method === 'POST') {
         if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('Forbidden', { status: 403 });
         const update = await request.json();
-        // всегда отвечаем 200, чтобы Telegram не повторял апдейт бесконечно
         try { await handleUpdate(env, update); } catch (e) { console.error('Bot error:', e.stack || e.message); }
         return new Response('ok');
       }
@@ -48,7 +47,6 @@ export default {
         const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
         const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Бот подключён` }) : null;
-        // что cisPay реально разрешает этому магазину прямо сейчас
         const cispay = await fetch('https://api.cispay.app/store/capabilities', {
           headers: { 'X-Shop-ID': env.CISPAY_SHOP_ID || '', 'X-Api-Key': env.CISPAY_API_KEY || '' },
         }).then(async r => ({ status: r.status, data: await r.json() })).catch(e => ({ error: e.message }));
@@ -118,15 +116,15 @@ export default {
         if (!token) return json({ error: 'No token' }, 401);
         const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
         if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
-        const session = JSON.parse(sessionRaw); 
+        const session = JSON.parse(sessionRaw);
         const { oldPassword, newPassword } = await request.json();
         if (newPassword.length < 6) return json({ error: 'Пароль минимум 6 символов' }, 400);
-        const userKey = `user:${session.username.toLowerCase()}`; 
+        const userKey = `user:${session.username.toLowerCase()}`;
         const raw = await env.WITHDRAWALS.get(userKey);
         if (!raw) return json({ error: 'User not found' }, 404);
-        const user = JSON.parse(raw); 
+        const user = JSON.parse(raw);
         if (user.password !== oldPassword) return json({ error: 'Неверный текущий пароль' }, 401);
-        user.password = newPassword; 
+        user.password = newPassword;
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         return json({ ok: true });
       }
@@ -137,24 +135,29 @@ export default {
         if (!token) return json({ error: 'No token' }, 401);
         const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
         if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
-        const session = JSON.parse(sessionRaw); 
+        const session = JSON.parse(sessionRaw);
         const userKey = `user:${session.username.toLowerCase()}`;
         const raw = await env.WITHDRAWALS.get(userKey);
         if (!raw) return json({ error: 'User not found' }, 404);
         const user = JSON.parse(raw);
         let refCode = user.refCode;
-        if (!refCode) { refCode = generateRefCode(user.username); user.refCode = refCode; await env.WITHDRAWALS.put(userKey, JSON.stringify(user)); }
+        if (!refCode) {
+          refCode = generateRefCode(user.username);
+          user.refCode = refCode;
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
+        }
         const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
         const referrals = [];
-        for (const k of list.keys) { 
-          const uRaw = await env.WITHDRAWALS.get(k.name); 
-          if (uRaw) { 
-            const u = JSON.parse(uRaw); 
-            if (u.referredBy === refCode) referrals.push({ username: u.username, joinedAt: u.createdAt }); 
-          } 
+        for (const k of list.keys) {
+          const uRaw = await env.WITHDRAWALS.get(k.name);
+          if (uRaw) {
+            const u = JSON.parse(uRaw);
+            if (u.referredBy === refCode) referrals.push({ username: u.username, joinedAt: u.createdAt });
+          }
         }
         const totalEarned = referrals.length * REFERRAL_BONUS;
-        return json({ ok: true, refCode, link: `https://t.me/ServerInvestapp?start=ref_${refCode}`, referrals, totalReferrals: referrals.length, totalEarned });
+        return json({ ok: true, refCode, link: `https://t.me/serverinvestapp?start=ref_${refCode}`, referrals, totalReferrals: referrals.length, totalEarned });
       }
 
       // 3. СЕРВЕРЫ
@@ -179,9 +182,9 @@ export default {
         if (!token) return json({ error: 'No token' }, 401);
         const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
         if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
-        const session = JSON.parse(sessionRaw); 
+        const session = JSON.parse(sessionRaw);
         const { modelId, username, comment } = await request.json();
-        const model = SERVER_CATALOG[modelId]; 
+        const model = SERVER_CATALOG[modelId];
         if (!model) return json({ error: 'Модель не найдена' }, 400);
         const requestId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         await env.WITHDRAWALS.put(`serverrequest:${requestId}`, JSON.stringify({
@@ -220,12 +223,12 @@ export default {
         const userId = user.id;
         const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' });
         const result = [];
-        for (const key of list.keys) { 
-          const raw = await env.WITHDRAWALS.get(key.name); 
-          if (raw) { 
-            const item = JSON.parse(raw); 
-            if (String(item.userId) === String(userId)) result.push(item); 
-          } 
+        for (const key of list.keys) {
+          const raw = await env.WITHDRAWALS.get(key.name);
+          if (raw) {
+            const item = JSON.parse(raw);
+            if (String(item.userId) === String(userId)) result.push(item);
+          }
         }
         result.sort((a, b) => b.createdAt - a.createdAt);
         return json({ ok: true, items: result });
@@ -453,13 +456,13 @@ export default {
       }
 
       if (path === '/api/admin/withdrawals' && request.method === 'GET') {
-        const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' }); 
+        const list = await env.WITHDRAWALS.list({ prefix: 'withdraw:' });
         const result = [];
-        for (const key of list.keys) { 
-          const raw = await env.WITHDRAWALS.get(key.name); 
-          if (raw) result.push(JSON.parse(raw)); 
+        for (const key of list.keys) {
+          const raw = await env.WITHDRAWALS.get(key.name);
+          if (raw) result.push(JSON.parse(raw));
         }
-        result.sort((a, b) => b.createdAt - a.createdAt); 
+        result.sort((a, b) => b.createdAt - a.createdAt);
         return json({ ok: true, items: result });
       }
 
@@ -485,7 +488,6 @@ export default {
         return json({ ok: true });
       }
 
-      // БАЛАНС И СЕРВЕРЫ ИЗ АДМИНКИ
       if (path === '/api/admin/balance' && request.method === 'POST') {
         const { username, amount, comment } = await request.json();
         if (!username || !Number.isFinite(Number(amount))) return json({ error: 'Неверные данные' }, 400);
@@ -515,7 +517,6 @@ export default {
         return json({ ok: true });
       }
 
-      // ПРОМОКОДЫ, ЗАЯВКИ, СООБЩЕНИЯ
       if (path === '/api/admin/promos' && request.method === 'GET') return json({ ok: true, items: await listByPrefix(env, 'promo:') });
 
       if (path === '/api/admin/promo' && request.method === 'DELETE') {
@@ -545,11 +546,9 @@ export default {
         return res.ok ? json({ ok: true }) : json({ error: res.description }, 400);
       }
 
-      // РАССЫЛКА
       if (path === '/api/admin/broadcast' && request.method === 'POST') {
         const { text } = await request.json();
         if (!text || !text.trim()) return json({ error: 'Пустой текст' }, 400);
-        
         const total = await queueBroadcast(env, { method: 'sendMessage', params: { text, parse_mode: 'HTML' } });
         if (total === null) return json({ error: 'Предыдущая рассылка ещё идёт' }, 409);
         const q = await processQueue(env);
@@ -564,7 +563,6 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // "* * * * *" досылает рассылку, остальные расписания начисляют доход
     ctx.waitUntil(event.cron.startsWith('*') ? processQueue(env) : accrueDailyIncome(env));
   }
 };
@@ -607,7 +605,6 @@ async function creditUser(env, username, amount, title) {
   return true;
 }
 
-// Сообщение об изменении баланса: пользователю и копия админу
 async function notifyBalance(env, user, delta, title, source = title) {
   if (!delta || !env.BOT_TOKEN) return;
   const icon = delta > 0 ? emoji('5877307202888273539', '📥') : '📤';
@@ -618,7 +615,7 @@ async function notifyBalance(env, user, delta, title, source = title) {
       await notifyAdmin(env, `${text}\n${pe('globe')} Откуда: ${esc(source)}\n${pe('user')} ${tgName(user.telegramUsername)} (<code>${esc(user.username)}</code>)`);
     }
   } catch (e) {
-    console.error('notifyBalance:', e.message); // сбой уведомления не должен ломать платёж
+    console.error('notifyBalance:', e.message);
   }
 }
 
@@ -633,7 +630,7 @@ async function accrueDailyIncome(env) {
   console.log("Запуск ежедневного начисления...");
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const now = new Date();
-  const dateStr = now.toLocaleDateString('ru-RU'); 
+  const dateStr = now.toLocaleDateString('ru-RU');
 
   const E_MONEY = "5811989245761426317";
   const E_DATE = "5987929428536075624";
@@ -660,7 +657,7 @@ async function accrueDailyIncome(env) {
       user.transactions = user.transactions || [];
       user.transactions.push({ title: 'Ежедневное начисление', amount: dailyIncome, positive: true, date: dateStr });
       await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
-      const message = 
+      const message =
         `<tg-emoji emoji-id="${E_MONEY}">💰</tg-emoji><b>Ежедневное начисление:</b>\n` +
         `<tg-emoji emoji-id="${E_DATE}">📅</tg-emoji><b>Дата:</b> ${dateStr}\n` +
         `<tg-emoji emoji-id="${E_SERVER}">🤖</tg-emoji><b>Серверов:</b> ${rentedCount}\n` +
@@ -677,7 +674,7 @@ async function accrueDailyIncome(env) {
 }
 
 // ═══════════════════════════════════════════════════════════
-// TELEGRAM-БОТ (без внешних библиотек)
+// TELEGRAM-БОТ
 // ═══════════════════════════════════════════════════════════
 
 const SITE_URL = 'https://server-invest.ru';
@@ -695,7 +692,6 @@ async function tg(env, method, params) {
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const emoji = (id, ch) => `<tg-emoji emoji-id="${id}">${ch}</tg-emoji>`;
 
-// Если Telegram не принял премиум-эмодзи или оформление кнопок, отправляем обычный вариант
 async function sendSafe(env, method, params) {
   let res = await tg(env, method, params);
   if (res.ok) return res;
@@ -732,12 +728,25 @@ async function ensureAccount(env, from, chatId) {
   };
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
   await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
+  await env.WITHDRAWALS.put(`refcode:${user.refCode}`, login);
   return { user, isNew: true };
 }
 
 async function handleStart(env, msg) {
   const chatId = String(msg.chat.id);
   const { user, isNew } = await ensureAccount(env, msg.from, chatId);
+
+  // Привязка реферала по deep-link /start ref_CODE
+  const payload = (msg.text || '').split(' ')[1] || '';
+  if (isNew && payload.startsWith('ref_')) {
+    const refCode = payload.slice(4).toUpperCase();
+    const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
+    if (ownerUsername && ownerUsername.toLowerCase() !== user.username.toLowerCase()) {
+      user.referredBy = refCode;
+      await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
+      await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус');
+    }
+  }
 
   await sendSafe(env, 'sendMessage', {
     chat_id: chatId, parse_mode: 'HTML',
@@ -773,9 +782,14 @@ function parseButtons(text) {
   for (const line of text.split('\n').map(l => l.trim()).filter(Boolean)) {
     const row = [];
     for (const part of line.split('|')) {
-      const m = part.trim().match(/^(.+?)\s+[-–—]\s+((?:https?|tg):\/\/\S+)$/);
-      if (!m) return null;
-      row.push({ text: m[1], url: m[2] });
+      const p = part.trim();
+      // формат 1: Текст - URL (старый)
+      let m = p.match(/^(.+?)\s+[-–—]\s+((?:https?|tg):\/\/\S+)$/);
+      if (m) { row.push({ text: m[1], url: m[2], style: 'primary' }); continue; }
+      // формат 2: Текст :: emoji_id :: URL
+      m = p.match(/^(.+?)\s*::\s*(\d{10,20})\s*::\s*((?:https?|tg):\/\/\S+)$/);
+      if (m) { row.push({ text: m[1], url: m[3], icon_custom_emoji_id: m[2], style: 'primary' }); continue; }
+      return null;
     }
     rows.push(row);
   }
@@ -785,13 +799,11 @@ function parseButtons(text) {
 function buildContent(msg) {
   const raw = msg.text ?? msg.caption ?? '';
   const entities = msg.entities || msg.caption_entities || [];
-  // HTML-теги, набранные вручную
   if (/<\/?(b|i|u|s|a|code|pre|blockquote|tg-spoiler)[\s>]/i.test(raw) && !entities.some(e => e.type !== 'url')) {
     if (msg.text) return { method: 'sendMessage', params: { text: raw, parse_mode: 'HTML' } };
     if (msg.photo) return { method: 'sendPhoto', params: { photo: msg.photo.at(-1).file_id, caption: raw, parse_mode: 'HTML' } };
     if (msg.video) return { method: 'sendVideo', params: { video: msg.video.file_id, caption: raw, parse_mode: 'HTML' } };
   }
-  // copyMessage сохраняет форматирование Telegram и любые вложения
   return { method: 'copyMessage', params: { from_chat_id: msg.chat.id, message_id: msg.message_id } };
 }
 
@@ -807,31 +819,52 @@ async function showPreview(env, chatId, state) {
 }
 
 async function queueBroadcast(env, job) {
-  if (await env.WITHDRAWALS.get('bc_queue')) return null;
+  const existing = await env.WITHDRAWALS.get('bc_queue');
+  if (existing) {
+    const q = JSON.parse(existing);
+    // авто-сброс зависшей очереди (позиция не двигалась > 10 мин)
+    if (Date.now() - (q.updatedAt || 0) < 10 * 60 * 1000) return null;
+    await env.WITHDRAWALS.delete('bc_queue');
+  }
+
+  // только те, у кого есть привязанный аккаунт (нажал /start)
   const ids = [];
   let cursor;
   do {
     const list = await env.WITHDRAWALS.list({ prefix: 'tg_user:', cursor });
-    ids.push(...list.keys.map(k => k.name.slice('tg_user:'.length)));
+    for (const k of list.keys) {
+      const chatId = k.name.slice('tg_user:'.length);
+      const linkRaw = await env.WITHDRAWALS.get(k.name);
+      if (!linkRaw) continue;
+      try {
+        const { username } = JSON.parse(linkRaw);
+        if (await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`)) ids.push(chatId);
+      } catch (e) { /* битая запись — пропускаем */ }
+    }
     cursor = list.list_complete ? null : list.cursor;
   } while (cursor);
-  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({ ...job, ids, pos: 0, sent: 0, failed: 0 }));
+
+  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({
+    ...job, ids, pos: 0, sent: 0, failed: 0, updatedAt: Date.now(),
+  }));
   return ids.length;
 }
 
-// Отправляет одну порцию; остальное досылает Cron каждую минуту
 async function processQueue(env) {
   const raw = await env.WITHDRAWALS.get('bc_queue');
   if (!raw) return { sent: 0, failed: 0 };
   const q = JSON.parse(raw);
   const end = Math.min(q.ids.length, q.pos + (Number(env.BROADCAST_BATCH) || 20));
+
   while (q.pos < end) {
     const res = await tg(env, q.method, { chat_id: q.ids[q.pos], ...q.params, reply_markup: q.markup });
-    if (res.error_code === 429) break;
-    res.ok ? q.sent++ : q.failed++;
+    if (res.error_code === 429) break; // флуд — досылаем позже
+    res.ok ? q.sent++ : q.failed++;    // 403/400 (удалён/заблокировал) — идём дальше
     q.pos++;
     await new Promise(r => setTimeout(r, 50));
   }
+
+  q.updatedAt = Date.now();
   if (q.pos >= q.ids.length) {
     await env.WITHDRAWALS.delete('bc_queue');
     if (env.ADMIN_ID) await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Рассылка завершена.\nОтправлено: ${q.sent}\nОшибок: ${q.failed}` });
@@ -891,11 +924,19 @@ async function handleUpdate(env, update) {
   if (state.step === 'content') {
     if (msg.media_group_id) return say('Альбомы не поддерживаются. Пришлите одно фото или видео.', [cancelRow]);
     await env.WITHDRAWALS.put('bc_state', JSON.stringify({ step: 'buttons', ...buildContent(msg) }), { expirationTtl: 3600 });
-    return say('Теперь кнопки, по одной строке на ряд:\n\n<code>Открыть сайт - https://server-invest.ru\nКанал - https://t.me/channel | Помощь - https://t.me/serverinvestsupp_bot</code>\n\nЗнак | ставит кнопки в один ряд.', [[{ text: 'Без кнопок', callback_data: 'bc_nobtn' }], cancelRow]);
+    return say(
+      'Теперь кнопки, по одной строке на ряд:\n\n' +
+      '<code>Открыть сайт - https://server-invest.ru\n' +
+      'Канал :: 5983399041197675256 :: https://t.me/channel | Помощь - https://t.me/serverinvestsupp_bot</code>\n\n' +
+      '• Знак <code>|</code> ставит кнопки в один ряд\n' +
+      '• После <code>::</code> укажите premium-emoji id (из @idstickerbot)\n' +
+      '• Цвет кнопок — синий (primary) по умолчанию',
+      [[{ text: 'Без кнопок', callback_data: 'bc_nobtn' }], cancelRow]
+    );
   }
   if (state.step === 'buttons') {
     const markup = parseButtons(msg.text || '');
-    if (!markup) return say('Не понял формат. Пример: <code>Сайт - https://server-invest.ru</code>', [cancelRow]);
+    if (!markup) return say('Не понял формат. Пример: <code>Сайт - https://server-invest.ru</code>\nили <code>Сайт :: 5983399041197675256 :: https://server-invest.ru</code>', [cancelRow]);
     return showPreview(env, chatId, { ...state, markup });
   }
 }
@@ -948,7 +989,6 @@ async function listByPrefix(env, prefix) {
   return items.sort((a, b) => b.createdAt - a.createdAt);
 }
 
-// Проверка подписи Telegram WebApp
 async function verifyInitData(env, initData) {
   const params = new URLSearchParams(initData);
   const hash = params.get('hash');
