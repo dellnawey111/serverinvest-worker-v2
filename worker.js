@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.6: кэш + миграция + ручные рефералы/очки + надёжные refcode + /gifts copy_text
+// v3.7: + auto fake contest users (10 min cron, auto-clear after contest)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -45,7 +45,6 @@ const CONTEST = {
 
 const CACHE_USERS_KEY = 'cache:users';
 const CACHE_USERS_TTL = 2 * 60 * 1000;
-
 const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
 const CACHE_LEADERBOARD_TTL = 5 * 60 * 1000;
 
@@ -304,6 +303,9 @@ export default {
         let update; try { update = JSON.parse(rawBody); } catch (e) { return json({ ok: false }, 400); }
         if (update.status === 'PAID') {
           const invoiceId = update.id;
+          const lockKey = `lock:cispay:${invoiceId}`;
+          if (await env.WITHDRAWALS.get(lockKey)) return json({ ok: true });
+          await env.WITHDRAWALS.put(lockKey, '1', { expirationTtl: 300 });
           const invRaw = await env.WITHDRAWALS.get(`cispay_invoice:${invoiceId}`);
           if (invRaw) {
             const inv = JSON.parse(invRaw);
@@ -357,6 +359,9 @@ export default {
         let update; try { update = JSON.parse(rawBody); } catch (e) { return json({ ok: false }, 400); }
         if (update.update_type === 'invoice_paid') {
           const invoiceId = update.payload.invoice_id;
+          const lockKey = `lock:crypto:${invoiceId}`;
+          if (await env.WITHDRAWALS.get(lockKey)) return json({ ok: true });
+          await env.WITHDRAWALS.put(lockKey, '1', { expirationTtl: 300 });
           const invRaw = await env.WITHDRAWALS.get(`crypto_invoice:${invoiceId}`);
           if (invRaw) {
             const inv = JSON.parse(invRaw);
@@ -413,7 +418,8 @@ export default {
         }
         if (!ranked) {
           const realUsers = await listByPrefix(env, 'user:');
-          const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+          const now = Date.now();
+          const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
           const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
           const entries = [];
           for (const u of realUsers) {
@@ -435,6 +441,7 @@ export default {
               points: Number(f.points) || 0,
               refs: Number(f.refs) || 0,
               topPlace: Number(f.topPlace) || 0,
+              createdAt: Number(f.createdAt) || 0,
               isReal: false,
               username: f.name,
             });
@@ -477,14 +484,9 @@ export default {
         const body = await request.json().catch(() => ({}));
         const login = String(body.login || '').trim();
         const password = String(body.password || '').trim();
-
         const expectedLogin = String(env.ADMIN_LOGIN || 'admin').trim();
         const expectedPass = String(env.ADMIN_PASSWORD || '').trim();
-
-        if (!expectedPass) {
-          return json({ error: 'ADMIN_PASSWORD не задан в переменных окружения воркера' }, 500);
-        }
-
+        if (!expectedPass) return json({ error: 'ADMIN_PASSWORD не задан в переменных окружения воркера' }, 500);
         if (login.toLowerCase() === expectedLogin.toLowerCase() && password === expectedPass) {
           const token = 'adm_' + crypto.randomUUID();
           await env.WITHDRAWALS.put(`admin_session:${token}`, '1', { expirationTtl: 60 * 60 * 24 });
@@ -519,6 +521,7 @@ export default {
             while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
             user.refCode = code;
           }
+          user.transactions = (user.transactions || []).slice(-200);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           await env.WITHDRAWALS.put(`refcode:${user.refCode}`, user.username);
           await invalidateUsersCache(env);
@@ -597,33 +600,22 @@ export default {
         return json({ ok: true, total: users.length, updated });
       }
 
-      // ── МИГРАЦИЯ REFCODE ──
       if (path === '/api/admin/migrate-refcodes' && request.method === 'POST') {
         const users = await listByPrefix(env, 'user:');
         let created = 0, fixed = 0;
         const usedCodes = new Set();
-        for (const u of users) {
-          if (u.refCode) usedCodes.add(u.refCode);
-        }
+        for (const u of users) if (u.refCode) usedCodes.add(u.refCode);
         for (const u of users) {
           if (!u.username) continue;
           const userKey = `user:${u.username.toLowerCase()}`;
           let changed = false;
           if (!u.refCode) {
-            let code;
-            let tries = 0;
-            do { code = generateRefCode(u.username); tries++; }
-            while (usedCodes.has(code) && tries < 20);
-            usedCodes.add(code);
-            u.refCode = code;
-            changed = true;
-            fixed++;
+            let code; let tries = 0;
+            do { code = generateRefCode(u.username); tries++; } while (usedCodes.has(code) && tries < 20);
+            usedCodes.add(code); u.refCode = code; changed = true; fixed++;
           }
           const existing = await env.WITHDRAWALS.get(`refcode:${u.refCode}`);
-          if (!existing) {
-            await env.WITHDRAWALS.put(`refcode:${u.refCode}`, u.username);
-            created++;
-          }
+          if (!existing) { await env.WITHDRAWALS.put(`refcode:${u.refCode}`, u.username); created++; }
           if (changed) await env.WITHDRAWALS.put(userKey, JSON.stringify(u));
         }
         await invalidateUsersCache(env);
@@ -646,10 +638,14 @@ export default {
           refs: Math.max(0, Number(refs) || 0),
           points: points !== undefined ? Math.max(0, Number(points) || 0) : Math.max(0, Number(refs) || 0),
           topPlace: Math.max(0, Number(topPlace) || 0),
+          createdAt: Date.now(),
           updatedAt: Date.now(),
         };
         const idx = list.findIndex(x => x.id === item.id);
-        if (idx !== -1) list[idx] = item; else list.push(item);
+        if (idx !== -1) {
+          item.createdAt = list[idx].createdAt || item.createdAt;
+          list[idx] = item;
+        } else list.push(item);
         await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
         await invalidateUsersCache(env);
         return json({ ok: true, item });
@@ -686,6 +682,7 @@ export default {
             points: Number(f.points) || 0,
             refs: Number(f.refs) || 0,
             topPlace: Number(f.topPlace) || 0,
+            createdAt: Number(f.createdAt) || 0,
             isReal: false,
           });
         }
@@ -864,44 +861,33 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(event.cron.startsWith('*') ? processQueue(env) : accrueDailyIncome(env));
+    const cron = event.cron;
+    if (cron === '5 21 * * *') {
+      ctx.waitUntil(accrueDailyIncome(env));
+    } else if (cron === '*/10 * * * *') {
+      ctx.waitUntil(handleContestFakes(env));
+    } else {
+      ctx.waitUntil(processQueue(env));
+    }
   }
 };
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } });
-}
-
-function getToken(request) {
-  const auth = request.headers.get('Authorization');
-  if (!auth) return null;
-  return auth.replace('Bearer ', '').trim();
-}
-
-function generateToken() {
-  return 'tkn_' + Date.now() + '_' + Math.random().toString(36).slice(2, 12);
-}
-
-function sanitizeUser(user) {
-  if (!user) return user;
-  const copy = { ...user };
-  delete copy.password;
-  return copy;
-}
-
+// ── УТИЛИТЫ ──
+function json(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }); }
+function getToken(request) { const auth = request.headers.get('Authorization'); return auth ? auth.replace('Bearer ', '').trim() : null; }
+function generateToken() { return 'tkn_' + Date.now() + '_' + Math.random().toString(36).slice(2, 12); }
+function sanitizeUser(user) { if (!user) return user; const copy = { ...user }; delete copy.password; return copy; }
 function generateRefCode(username) {
   const clean = String(username || 'USER').replace(/^tg_/i, '').replace(/[^a-zA-Z0-9]/g, '');
   const base = (clean || 'USER').slice(0, 4).toUpperCase();
   return base + Math.floor(1000 + Math.random() * 9000);
 }
-
 function userDisplayName(u) {
   if (u && u.displayName) return u.displayName;
   if (u && u.telegramFirstName) return u.telegramFirstName;
   if (u && u.telegramUsername) return '@' + u.telegramUsername;
   return u && u.username ? u.username : 'user';
 }
-
 async function countReferrals(env, refCode) {
   if (!refCode) return 0;
   const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
@@ -910,46 +896,36 @@ async function countReferrals(env, refCode) {
   if (!raw) return 0;
   try { return Number(JSON.parse(raw).referralCount) || 0; } catch (e) { return 0; }
 }
-
 async function getCachedUsers(env, force = false) {
   if (!force) {
     const cached = await env.WITHDRAWALS.get(CACHE_USERS_KEY, { type: 'json' });
-    if (cached && Date.now() - cached.ts < CACHE_USERS_TTL) {
-      return cached.items || [];
-    }
+    if (cached && Date.now() - cached.ts < CACHE_USERS_TTL) return cached.items || [];
   }
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const items = [];
   for (const k of list.keys) {
     const raw = await env.WITHDRAWALS.get(k.name);
-    if (raw) {
-      try { items.push(JSON.parse(raw)); } catch (e) {}
-    }
+    if (raw) { try { items.push(JSON.parse(raw)); } catch (e) {} }
   }
   items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   await env.WITHDRAWALS.put(CACHE_USERS_KEY, JSON.stringify({ ts: Date.now(), items }));
   return items;
 }
-
 async function invalidateUsersCache(env) {
   await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
   await env.WITHDRAWALS.delete(CACHE_LEADERBOARD_KEY);
 }
-
 function assignPlaces(entries) {
   const total = entries.length;
   const used = new Set();
   const placed = new Array(total).fill(null);
-
   const manual = entries
     .filter(e => Number(e.topPlace) > 0)
     .sort((a, b) => (Number(a.topPlace) - Number(b.topPlace)) || ((b.points || 0) - (a.points || 0)));
-
   for (const e of manual) {
     let p = Math.floor(Number(e.topPlace));
     if (p < 1) p = 1;
     if (p > total) p = total;
-
     if (used.has(p)) {
       let found = 0;
       for (let d = 1; d <= total; d++) {
@@ -962,24 +938,19 @@ function assignPlaces(entries) {
     used.add(p);
     placed[p - 1] = e;
   }
-
   const rest = entries
     .filter(e => !(Number(e.topPlace) > 0))
     .sort((a, b) => {
       if ((b.points || 0) !== (a.points || 0)) return (b.points || 0) - (a.points || 0);
       if ((b.refs || 0) !== (a.refs || 0)) return (b.refs || 0) - (a.refs || 0);
+      if ((b.createdAt || 0) !== (a.createdAt || 0)) return (b.createdAt || 0) - (a.createdAt || 0);
       return String(a.name || '').localeCompare(String(b.name || ''));
     });
-
   let ri = 0;
-  for (let i = 0; i < total; i++) {
-    if (!placed[i]) placed[i] = rest[ri++] || null;
-  }
-
+  for (let i = 0; i < total; i++) if (!placed[i]) placed[i] = rest[ri++] || null;
   placed.forEach((e, i) => { if (e) e.place = i + 1; });
   return placed.filter(Boolean);
 }
-
 async function creditUser(env, username, amount, title, silent = false) {
   const userKey = `user:${username.toLowerCase()}`;
   const userRaw = await env.WITHDRAWALS.get(userKey);
@@ -989,9 +960,9 @@ async function creditUser(env, username, amount, title, silent = false) {
   user.balance = Math.round((prevBalance + Number(amount)) * 100) / 100;
   user.transactions = user.transactions || [];
   user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, date: new Date().toLocaleString('ru-RU') });
+  if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   if (!silent) await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
-
   if (Number(amount) > 0) {
     const refCode = user.referredBy;
     if (refCode && !user.depositBonusGiven) {
@@ -1005,8 +976,7 @@ async function creditUser(env, username, amount, title, silent = false) {
           const owner = JSON.parse(ownerRaw);
           if (owner.telegramChatId) {
             await sendSafe(env, 'sendMessage', {
-              chat_id: owner.telegramChatId,
-              parse_mode: 'HTML',
+              chat_id: owner.telegramChatId, parse_mode: 'HTML',
               text: `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>`
             });
           }
@@ -1016,7 +986,6 @@ async function creditUser(env, username, amount, title, silent = false) {
   }
   return true;
 }
-
 async function bumpContestScore(env, username, delta) {
   const userKey = `user:${String(username).toLowerCase()}`;
   const raw = await env.WITHDRAWALS.get(userKey);
@@ -1026,7 +995,6 @@ async function bumpContestScore(env, username, delta) {
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   await invalidateUsersCache(env);
 }
-
 async function notifyBalance(env, user, delta, title, source = title) {
   if (!delta || !env.BOT_TOKEN) return;
   const icon = delta > 0 ? emoji('5877307202888273539', '📥') : '📤';
@@ -1038,7 +1006,6 @@ async function notifyBalance(env, user, delta, title, source = title) {
     }
   } catch (e) { console.error('notifyBalance:', e.message); }
 }
-
 async function hmacHex(secret, data) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -1046,6 +1013,7 @@ async function hmacHex(secret, data) {
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ ──
 async function accrueDailyIncome(env) {
   console.log("Запуск ежедневного начисления...");
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
@@ -1068,6 +1036,7 @@ async function accrueDailyIncome(env) {
       user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
       user.transactions = user.transactions || [];
       user.transactions.push({ title: 'Ежедневное начисление', amount: dailyIncome, positive: true, date: dateStr });
+      if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
       await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
       const message =
         `<tg-emoji emoji-id="${E_MONEY}">💰</tg-emoji><b>Ежедневное начисление:</b>\n` +
@@ -1085,6 +1054,89 @@ async function accrueDailyIncome(env) {
   console.log("Начисление завершено.");
 }
 
+// ── ФЕЙКОВЫЕ УЧАСТНИКИ КОНКУРСА ──
+async function handleContestFakes(env) {
+  try {
+    const now = Date.now();
+    if (now >= CONTEST.endAt) {
+      const raw = await env.WITHDRAWALS.get('contest_fake');
+      if (raw) {
+        await env.WITHDRAWALS.delete('contest_fake');
+        await env.WITHDRAWALS.delete(CACHE_LEADERBOARD_KEY);
+        console.log('Contest finished: fake users cleared');
+      }
+      return;
+    }
+    if (now < CONTEST.startAt) return;
+    await spawnFakeContestUser(env);
+  } catch (e) {
+    console.error('handleContestFakes error:', e.message);
+  }
+}
+
+async function spawnFakeContestUser(env) {
+  try {
+    const realUsers = await listByPrefix(env, 'user:');
+    const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+    let fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+    const entries = [];
+    for (const u of realUsers) {
+      if (!u || !u.username) continue;
+      entries.push({
+        username: u.username,
+        points: Number(u.contestPoints) || 0,
+        refs: Number(u.referralCount) || 0,
+        topPlace: Number(u.topPlace) || 0,
+        isReal: true,
+      });
+    }
+    for (const f of fake) {
+      entries.push({
+        username: f.name,
+        points: Number(f.points) || 0,
+        refs: Number(f.refs) || 0,
+        topPlace: Number(f.topPlace) || 0,
+        createdAt: Number(f.createdAt) || 0,
+        isReal: false,
+      });
+    }
+    const ranked = assignPlaces(entries);
+    if (ranked.length < 10) { console.log('spawnFakeContestUser: skip, <10 participants'); return; }
+    const tenth = ranked[9];
+    const top10MinPoints = tenth ? Number(tenth.points) || 0 : 0;
+    if (top10MinPoints < 10) { console.log('spawnFakeContestUser: skip, top-10 points too low'); return; }
+    const eleventh = ranked[10];
+    const eleventhPoints = eleventh ? Number(eleventh.points) || 0 : 0;
+    let newPoints;
+    const high = top10MinPoints - 1;
+    const low = Math.min(eleventhPoints, high);
+    if (high > low) newPoints = low + Math.max(1, Math.floor((high - low) / 2));
+    else newPoints = Math.max(0, high);
+    const names = ['Александр', 'Дмитрий', 'Максим', 'Иван', 'Артём', 'Никита', 'Михаил', 'Даниил', 'Егор', 'Кирилл', 'Андрей', 'Роман', 'Сергей', 'Владимир', 'Павел', 'Тимур', 'Марк', 'Лев', 'Матвей', 'Глеб'];
+    const name = names[Math.floor(Math.random() * names.length)] + ' ' + String.fromCharCode(65 + Math.floor(Math.random() * 26)) + '.';
+    const newFake = {
+      id: 'fake_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      name,
+      refs: Math.max(0, Math.floor(newPoints / 2)),
+      points: newPoints,
+      topPlace: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    fake.push(newFake);
+    const MAX_FAKE = 3000;
+    if (fake.length > MAX_FAKE) {
+      fake.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      fake = fake.slice(0, MAX_FAKE);
+    }
+    await env.WITHDRAWALS.put('contest_fake', JSON.stringify(fake));
+    await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
+    console.log('Fake spawned:', newFake.name, 'points:', newPoints, 'total:', fake.length);
+  } catch (e) {
+    console.error('spawnFakeContestUser error:', e.message);
+  }
+}
+
 // ═══════════════════════════════════════════════════════════
 // TELEGRAM-БОТ
 // ═══════════════════════════════════════════════════════════
@@ -1099,10 +1151,8 @@ async function tg(env, method, params) {
   if (!data.ok) console.error(method, data.description);
   return data;
 }
-
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const emoji = (id, ch) => `<tg-emoji emoji-id="${id}">${ch}</tg-emoji>`;
-
 async function sendSafe(env, method, params) {
   let res = await tg(env, method, params);
   if (res.ok) return res;
@@ -1110,10 +1160,7 @@ async function sendSafe(env, method, params) {
   for (const f of ['text', 'caption']) if (plain[f]) plain[f] = plain[f].replace(/<\/?tg-emoji[^>]*>/g, '');
   return tg(env, method, plain);
 }
-
-async function webhookSecret(env) {
-  return (await hmacHex(env.BOT_TOKEN, 'webhook')).slice(0, 48);
-}
+async function webhookSecret(env) { return (await hmacHex(env.BOT_TOKEN, 'webhook')).slice(0, 48); }
 
 async function ensureAccount(env, from, chatId) {
   const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
@@ -1130,8 +1177,7 @@ async function ensureAccount(env, from, chatId) {
         let code = generateRefCode(user.username);
         let tries = 0;
         while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
-        user.refCode = code;
-        changed = true;
+        user.refCode = code; changed = true;
         await env.WITHDRAWALS.put(`refcode:${code}`, user.username);
       } else {
         const existingRef = await env.WITHDRAWALS.get(`refcode:${user.refCode}`);
@@ -1144,8 +1190,7 @@ async function ensureAccount(env, from, chatId) {
   }
   const base = from.username || `user_${chatId}`;
   let login;
-  do { login = `${base}${Math.floor(1000 + Math.random() * 9000)}`; }
-  while (await env.WITHDRAWALS.get(`user:${login.toLowerCase()}`));
+  do { login = `${base}${Math.floor(1000 + Math.random() * 9000)}`; } while (await env.WITHDRAWALS.get(`user:${login.toLowerCase()}`));
   const password = [...crypto.getRandomValues(new Uint8Array(8))].map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
   let refCode = generateRefCode(login);
   let tries = 0;
@@ -1165,7 +1210,6 @@ async function ensureAccount(env, from, chatId) {
 async function handleStart(env, msg) {
   const chatId = String(msg.chat.id);
   const { user, isNew } = await ensureAccount(env, msg.from, chatId);
-
   const payload = (msg.text || '').split(' ')[1] || '';
   if (payload.startsWith('ref_') && !user.referredBy) {
     const refCode = payload.slice(4).toUpperCase();
@@ -1175,10 +1219,8 @@ async function handleStart(env, msg) {
       user.referredByUsername = ownerUsername;
       user.referredAt = Date.now();
       await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
-
       await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус', true);
       await bumpContestScore(env, ownerUsername, CONTEST.pointsPerRef);
-
       const ownerRaw0 = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
       if (ownerRaw0) {
         const owner0 = JSON.parse(ownerRaw0);
@@ -1186,17 +1228,14 @@ async function handleStart(env, msg) {
         await env.WITHDRAWALS.put(`user:${ownerUsername.toLowerCase()}`, JSON.stringify(owner0));
       }
       await invalidateUsersCache(env);
-
       const totalRefs = await countReferrals(env, refCode);
-
       const ownerRaw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
       if (ownerRaw) {
         const owner = JSON.parse(ownerRaw);
         if (owner.telegramChatId) {
           const refName = user.telegramUsername ? '@' + user.telegramUsername : (user.telegramFirstName || user.username);
           const res = await sendSafe(env, 'sendMessage', {
-            chat_id: owner.telegramChatId,
-            parse_mode: 'HTML',
+            chat_id: owner.telegramChatId, parse_mode: 'HTML',
             text:
               `${emoji('5890944389773005080', '💬')}<b>Пополнение: +${REFERRAL_BONUS}₽</b>\n\n` +
               `${emoji('5877530150345641603', '👤')}<b>У вас новый реферал ${esc(refName)}</b>\n` +
@@ -1209,7 +1248,6 @@ async function handleStart(env, msg) {
       }
     }
   }
-
   await sendSafe(env, 'sendMessage', {
     chat_id: chatId, parse_mode: 'HTML',
     text: `${emoji('5312326644764018054', '✅')} <b>${isNew ? 'Аккаунт создан и привязан к Telegram.' : 'Ваш аккаунт привязан к Telegram.'}</b>\n\n` +
@@ -1218,7 +1256,6 @@ async function handleStart(env, msg) {
       `${emoji('5879895758202735862', '🔒')} <b>Сохраните эти данные.</b>\n` +
       `${emoji('5879585266426973039', '🌐')} <b>Они понадобятся для входа в веб-версию.</b>`,
   });
-
   const welcome = {
     chat_id: chatId, parse_mode: 'HTML',
     caption: `${emoji('5197288647275071607', '🛡')} <b>Welcome to Server Invest</b>\n\n` +
@@ -1230,7 +1267,6 @@ async function handleStart(env, msg) {
   };
   const photo = await sendSafe(env, 'sendPhoto', { ...welcome, photo: `${SITE_URL}/logo.jpg` });
   if (!photo.ok) await sendSafe(env, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: welcome.caption, reply_markup: welcome.reply_markup });
-
   if (isNew && env.ADMIN_ID) {
     await notifyAdmin(env, `${pe('user')} <b>Новый пользователь!</b>\n\n${pe('key')} Логин: <code>${esc(user.username)}</code>\n${pe('globe')} TG: ${tgName(msg.from.username)}\n${pe('sum')} ID в системе: <code>${user.id}</code>`);
   }
@@ -1372,7 +1408,6 @@ async function handleUpdate(env, update) {
     return say('<b>Админ-панель</b>', [[{ text: '📣 Создать рассылку', callback_data: 'bc_new' }]]);
   }
 
-  // /gifts — с кнопкой copy_text
   if (command === '/gifts') {
     const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
     if (!linkRaw) return say('Аккаунт не привязан. Напишите /start');
@@ -1380,29 +1415,22 @@ async function handleUpdate(env, update) {
     const userRaw = await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`);
     if (!userRaw) return say('Аккаунт не найден. Напишите /start');
     const user = JSON.parse(userRaw);
-
     let refCode = user.refCode;
     if (!refCode) {
       refCode = generateRefCode(user.username);
       let tries = 0;
-      while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) {
-        refCode = generateRefCode(user.username);
-        tries++;
-      }
+      while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) { refCode = generateRefCode(user.username); tries++; }
       user.refCode = refCode;
       await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
     }
     const existingRef = await env.WITHDRAWALS.get(`refcode:${refCode}`);
     if (!existingRef) await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
-
     const refs = Number(user.referralCount) || 0;
     const points = Number(user.contestPoints) || 0;
     const place = await getContestPlace(env, user);
     const refLink = `https://t.me/serverinvestapp?start=ref_${refCode}`;
-
     return sendSafe(env, 'sendMessage', {
-      chat_id: chatId,
-      parse_mode: 'HTML',
+      chat_id: chatId, parse_mode: 'HTML',
       text:
         `${emoji('5976406997648548203', '🎁')}<b>GIFTS FROM SERVER INVEST </b>\n\n` +
         `${emoji('5944970130554359187', '👥')}<b>Referral: ${refs}</b>\n` +
@@ -1410,15 +1438,7 @@ async function handleUpdate(env, update) {
         `${emoji('5846008814129649022', '👥')}<b>Place in the top: ${place}</b>\n\n` +
         `${emoji('5879585266426973039', '🔗')}<b>Ваша реферальная ссылка:</b>\n` +
         `<code>${esc(refLink)}</code>`,
-      reply_markup: {
-        inline_keyboard: [[
-          {
-            text: '📋 Скопировать ссылку',
-            copy_text: { text: refLink },
-            style: 'primary'
-          }
-        ]]
-      }
+      reply_markup: { inline_keyboard: [[{ text: '📋 Скопировать ссылку', copy_text: { text: refLink }, style: 'primary' }]] }
     });
   }
 
@@ -1455,14 +1475,14 @@ async function getContestPlace(env, user) {
   }
   if (!ranked) {
     const realUsers = await listByPrefix(env, 'user:');
-    const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
+    const now = Date.now();
+    const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
     const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
     const entries = [];
     for (const u of realUsers) {
       if (!u || !u.username) continue;
       entries.push({
-        username: u.username,
-        name: userDisplayName(u),
+        username: u.username, name: userDisplayName(u),
         points: Number(u.contestPoints) || 0,
         refs: Number(u.referralCount) || 0,
         topPlace: Number(u.topPlace) || 0,
@@ -1471,11 +1491,11 @@ async function getContestPlace(env, user) {
     }
     for (const f of fake) {
       entries.push({
-        username: f.name,
-        name: f.name,
+        username: f.name, name: f.name,
         points: Number(f.points) || 0,
         refs: Number(f.refs) || 0,
         topPlace: Number(f.topPlace) || 0,
+        createdAt: Number(f.createdAt) || 0,
         isReal: false,
       });
     }
@@ -1519,6 +1539,7 @@ async function processServerRequest(env, id, approve) {
     user.balance = Math.round((user.balance - r.price) * 100) / 100;
     user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: r.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
     user.transactions = [...(user.transactions || []), { title: `Покупка сервера ${model.name}`, amount: r.price, positive: false, date: new Date().toLocaleString('ru-RU') }];
+    if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
     await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
     await invalidateUsersCache(env);
   }
@@ -1533,7 +1554,7 @@ async function listByPrefix(env, prefix) {
   const list = await env.WITHDRAWALS.list({ prefix });
   const items = [];
   for (const k of list.keys) { const raw = await env.WITHDRAWALS.get(k.name); if (raw) items.push(JSON.parse(raw)); }
-  return items.sort((a, b) => b.createdAt - a.createdAt);
+  return items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
 async function verifyInitData(env, initData) {
