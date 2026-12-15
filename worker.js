@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.7: + auto fake contest users (10 min cron, auto-clear after contest)
+// v3.8: единый cron */10, авто-фейки конкурса, оптимизация KV list,
+//       ежедневное начисление в 21:05 UTC (00:05 МСК)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -44,9 +45,9 @@ const CONTEST = {
 };
 
 const CACHE_USERS_KEY = 'cache:users';
-const CACHE_USERS_TTL = 2 * 60 * 1000;
+const CACHE_USERS_TTL = 5 * 60 * 1000;
 const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
-const CACHE_LEADERBOARD_TTL = 5 * 60 * 1000;
+const CACHE_LEADERBOARD_TTL = 10 * 60 * 1000;
 
 export default {
   async fetch(request, env, ctx) {
@@ -417,36 +418,7 @@ export default {
           } catch (e) {}
         }
         if (!ranked) {
-          const realUsers = await listByPrefix(env, 'user:');
-          const now = Date.now();
-          const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
-          const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-          const entries = [];
-          for (const u of realUsers) {
-            if (!u || !u.username) continue;
-            entries.push({
-              id: u.id || u.username,
-              name: userDisplayName(u),
-              points: Number(u.contestPoints) || 0,
-              refs: Number(u.referralCount) || 0,
-              topPlace: Number(u.topPlace) || 0,
-              isReal: true,
-              username: u.username,
-            });
-          }
-          for (const f of fake) {
-            entries.push({
-              id: f.id,
-              name: f.name,
-              points: Number(f.points) || 0,
-              refs: Number(f.refs) || 0,
-              topPlace: Number(f.topPlace) || 0,
-              createdAt: Number(f.createdAt) || 0,
-              isReal: false,
-              username: f.name,
-            });
-          }
-          ranked = assignPlaces(entries);
+          ranked = await buildLeaderboard(env);
           await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
         }
 
@@ -521,7 +493,7 @@ export default {
             while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
             user.refCode = code;
           }
-          user.transactions = (user.transactions || []).slice(-200);
+          if (user.transactions && user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           await env.WITHDRAWALS.put(`refcode:${user.refCode}`, user.username);
           await invalidateUsersCache(env);
@@ -861,14 +833,17 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    const cron = event.cron;
-    if (cron === '5 21 * * *') {
+    // Единый cron: */10 * * * *
+    // 21:05 UTC = 00:05 МСК — ежедневное начисление
+    const now = new Date();
+    const isDailyTime = now.getUTCHours() === 21 && now.getUTCMinutes() === 5;
+    if (isDailyTime) {
       ctx.waitUntil(accrueDailyIncome(env));
-    } else if (cron === '*/10 * * * *') {
-      ctx.waitUntil(handleContestFakes(env));
     } else {
-      ctx.waitUntil(processQueue(env));
+      ctx.waitUntil(handleContestFakes(env));
     }
+    // Очередь рассылки — тоже можно подхватывать тут
+    ctx.waitUntil(processQueue(env));
   }
 };
 
@@ -915,6 +890,7 @@ async function invalidateUsersCache(env) {
   await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
   await env.WITHDRAWALS.delete(CACHE_LEADERBOARD_KEY);
 }
+
 function assignPlaces(entries) {
   const total = entries.length;
   const used = new Set();
@@ -951,6 +927,40 @@ function assignPlaces(entries) {
   placed.forEach((e, i) => { if (e) e.place = i + 1; });
   return placed.filter(Boolean);
 }
+
+async function buildLeaderboard(env) {
+  const realUsers = await getCachedUsers(env);
+  const now = Date.now();
+  const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
+  const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
+  const entries = [];
+  for (const u of realUsers) {
+    if (!u || !u.username) continue;
+    entries.push({
+      id: u.id || u.username,
+      name: userDisplayName(u),
+      points: Number(u.contestPoints) || 0,
+      refs: Number(u.referralCount) || 0,
+      topPlace: Number(u.topPlace) || 0,
+      isReal: true,
+      username: u.username,
+    });
+  }
+  for (const f of fake) {
+    entries.push({
+      id: f.id,
+      name: f.name,
+      points: Number(f.points) || 0,
+      refs: Number(f.refs) || 0,
+      topPlace: Number(f.topPlace) || 0,
+      createdAt: Number(f.createdAt) || 0,
+      isReal: false,
+      username: f.name,
+    });
+  }
+  return assignPlaces(entries);
+}
+
 async function creditUser(env, username, amount, title, silent = false) {
   const userKey = `user:${username.toLowerCase()}`;
   const userRaw = await env.WITHDRAWALS.get(userKey);
@@ -986,6 +996,7 @@ async function creditUser(env, username, amount, title, silent = false) {
   }
   return true;
 }
+
 async function bumpContestScore(env, username, delta) {
   const userKey = `user:${String(username).toLowerCase()}`;
   const raw = await env.WITHDRAWALS.get(userKey);
@@ -995,6 +1006,7 @@ async function bumpContestScore(env, username, delta) {
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   await invalidateUsersCache(env);
 }
+
 async function notifyBalance(env, user, delta, title, source = title) {
   if (!delta || !env.BOT_TOKEN) return;
   const icon = delta > 0 ? emoji('5877307202888273539', '📥') : '📤';
@@ -1006,6 +1018,7 @@ async function notifyBalance(env, user, delta, title, source = title) {
     }
   } catch (e) { console.error('notifyBalance:', e.message); }
 }
+
 async function hmacHex(secret, data) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -1013,7 +1026,7 @@ async function hmacHex(secret, data) {
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ ──
+// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (в 21:05 UTC = 00:05 МСК) ──
 async function accrueDailyIncome(env) {
   console.log("Запуск ежедневного начисления...");
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
@@ -1076,7 +1089,8 @@ async function handleContestFakes(env) {
 
 async function spawnFakeContestUser(env) {
   try {
-    const realUsers = await listByPrefix(env, 'user:');
+    // Используем кэш пользователей — сокращает list-запросы
+    const realUsers = await getCachedUsers(env);
     const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
     let fake = fakeRaw ? JSON.parse(fakeRaw) : [];
     const entries = [];
@@ -1130,6 +1144,7 @@ async function spawnFakeContestUser(env) {
       fake = fake.slice(0, MAX_FAKE);
     }
     await env.WITHDRAWALS.put('contest_fake', JSON.stringify(fake));
+    // не сбрасываем кэш лидерборда — пусть живёт свои 10 минут
     await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
     console.log('Fake spawned:', newFake.name, 'points:', newPoints, 'total:', fake.length);
   } catch (e) {
@@ -1474,32 +1489,7 @@ async function getContestPlace(env, user) {
     } catch (e) {}
   }
   if (!ranked) {
-    const realUsers = await listByPrefix(env, 'user:');
-    const now = Date.now();
-    const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
-    const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-    const entries = [];
-    for (const u of realUsers) {
-      if (!u || !u.username) continue;
-      entries.push({
-        username: u.username, name: userDisplayName(u),
-        points: Number(u.contestPoints) || 0,
-        refs: Number(u.referralCount) || 0,
-        topPlace: Number(u.topPlace) || 0,
-        isReal: true,
-      });
-    }
-    for (const f of fake) {
-      entries.push({
-        username: f.name, name: f.name,
-        points: Number(f.points) || 0,
-        refs: Number(f.refs) || 0,
-        topPlace: Number(f.topPlace) || 0,
-        createdAt: Number(f.createdAt) || 0,
-        isReal: false,
-      });
-    }
-    ranked = assignPlaces(entries);
+    ranked = await buildLeaderboard(env);
     await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
   }
   const idx = ranked.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
