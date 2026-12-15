@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (v3.4: кэш + миграция + ручные рефералы/очки)
+// CLOUDFLARE WORKER — ServerInvest API (v3.5: кэш + миграция + ручные рефералы/очки + надёжные реф-ключи)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -178,6 +178,9 @@ export default {
           user.refCode = refCode;
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
           await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
+        } else {
+          const existingRef = await env.WITHDRAWALS.get(`refcode:${refCode}`);
+          if (!existingRef) await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
         }
         const users = await getCachedUsers(env);
         const referrals = users
@@ -509,12 +512,23 @@ export default {
           if (points !== undefined) user.contestPoints = Number(points) || 0;
           if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
           if (refs !== undefined) user.referralCount = Math.max(0, Number(refs) || 0);
+          // Гарантируем наличие refCode и ключа refcode:
+          if (!user.refCode) {
+            let code = generateRefCode(user.username);
+            let tries = 0;
+            while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
+            user.refCode = code;
+          }
           await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await env.WITHDRAWALS.put(`refcode:${user.refCode}`, user.username);
           await invalidateUsersCache(env);
           const delta = Math.round(((Number(user.balance) || 0) - before) * 100) / 100;
           if (delta) await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
           return json({ ok: true, user: sanitizeUser(user) });
         } else {
+          let refCode = generateRefCode(username);
+          let tries = 0;
+          while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) { refCode = generateRefCode(username); tries++; }
           const newUser = {
             id: id || Date.now(), username, password,
             balance: Number(balance) || 0, transactions: [], servers: [],
@@ -523,8 +537,10 @@ export default {
             contestPoints: Number(points) || 0,
             topPlace: Number(topPlace) || 0,
             referralCount: Math.max(0, Number(refs) || 0),
+            refCode,
           };
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
+          await env.WITHDRAWALS.put(`refcode:${refCode}`, username);
           await invalidateUsersCache(env);
           return json({ ok: true, user: sanitizeUser(newUser) });
         }
@@ -532,7 +548,17 @@ export default {
 
       if (path === '/api/admin/user' && request.method === 'DELETE') {
         const username = url.searchParams.get('username');
-        await env.WITHDRAWALS.delete(`user:${username.toLowerCase()}`);
+        if (!username) return json({ error: 'username required' }, 400);
+        const userKey = `user:${username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (raw) {
+          try {
+            const user = JSON.parse(raw);
+            if (user.refCode) await env.WITHDRAWALS.delete(`refcode:${user.refCode}`);
+            if (user.telegramChatId) await env.WITHDRAWALS.delete(`tg_user:${user.telegramChatId}`);
+          } catch (e) {}
+        }
+        await env.WITHDRAWALS.delete(userKey);
         await invalidateUsersCache(env);
         return json({ ok: true });
       }
@@ -569,6 +595,39 @@ export default {
         }
         await invalidateUsersCache(env);
         return json({ ok: true, total: users.length, updated });
+      }
+
+      // ── МИГРАЦИЯ REFCODE (новая) ──
+      if (path === '/api/admin/migrate-refcodes' && request.method === 'POST') {
+        const users = await listByPrefix(env, 'user:');
+        let created = 0, fixed = 0;
+        const usedCodes = new Set();
+        for (const u of users) {
+          if (u.refCode) usedCodes.add(u.refCode);
+        }
+        for (const u of users) {
+          if (!u.username) continue;
+          const userKey = `user:${u.username.toLowerCase()}`;
+          let changed = false;
+          if (!u.refCode) {
+            let code;
+            let tries = 0;
+            do { code = generateRefCode(u.username); tries++; }
+            while (usedCodes.has(code) && tries < 20);
+            usedCodes.add(code);
+            u.refCode = code;
+            changed = true;
+            fixed++;
+          }
+          const existing = await env.WITHDRAWALS.get(`refcode:${u.refCode}`);
+          if (!existing) {
+            await env.WITHDRAWALS.put(`refcode:${u.refCode}`, u.username);
+            created++;
+          }
+          if (changed) await env.WITHDRAWALS.put(userKey, JSON.stringify(u));
+        }
+        await invalidateUsersCache(env);
+        return json({ ok: true, total: users.length, fixedRefCodeField: fixed, createdRefcodeKeys: created });
       }
 
       if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
@@ -831,7 +890,9 @@ function sanitizeUser(user) {
 }
 
 function generateRefCode(username) {
-  return username.slice(0, 4).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
+  const clean = String(username || 'USER').replace(/^tg_/i, '').replace(/[^a-zA-Z0-9]/g, '');
+  const base = (clean || 'USER').slice(0, 4).toUpperCase();
+  return base + Math.floor(1000 + Math.random() * 9000);
 }
 
 function userDisplayName(u) {
@@ -1057,29 +1118,48 @@ async function webhookSecret(env) {
 async function ensureAccount(env, from, chatId) {
   const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
   if (linkRaw) {
-    const raw = await env.WITHDRAWALS.get(`user:${JSON.parse(linkRaw).username.toLowerCase()}`);
+    let linkedUsername = '';
+    try { linkedUsername = JSON.parse(linkRaw).username; } catch (e) {}
+    const raw = linkedUsername ? await env.WITHDRAWALS.get(`user:${linkedUsername.toLowerCase()}`) : null;
     if (raw) {
       const user = JSON.parse(raw);
       let changed = false;
       if (user.telegramUsername !== (from.username || '')) { user.telegramUsername = from.username || ''; changed = true; }
       if (user.telegramFirstName !== (from.first_name || '')) { user.telegramFirstName = from.first_name || ''; changed = true; }
+      // Гарантируем наличие refCode и ключа refcode:
+      if (!user.refCode) {
+        let code = generateRefCode(user.username);
+        let tries = 0;
+        while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
+        user.refCode = code;
+        changed = true;
+        await env.WITHDRAWALS.put(`refcode:${code}`, user.username);
+      } else {
+        const existingRef = await env.WITHDRAWALS.get(`refcode:${user.refCode}`);
+        if (!existingRef) await env.WITHDRAWALS.put(`refcode:${user.refCode}`, user.username);
+      }
       if (changed) await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
       return { user, isNew: false };
     }
+    // Пользователь удалён, но tg_user остался — чистим
+    await env.WITHDRAWALS.delete(`tg_user:${chatId}`);
   }
   const base = from.username || `user_${chatId}`;
   let login;
   do { login = `${base}${Math.floor(1000 + Math.random() * 9000)}`; }
   while (await env.WITHDRAWALS.get(`user:${login.toLowerCase()}`));
   const password = [...crypto.getRandomValues(new Uint8Array(8))].map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
+  let refCode = generateRefCode(login);
+  let tries = 0;
+  while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) { refCode = generateRefCode(login); tries++; }
   const user = {
     id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
     telegramChatId: chatId, telegramUsername: from.username || '', telegramFirstName: from.first_name || '',
-    createdAt: Date.now(), refCode: generateRefCode(login), contestPoints: 0, topPlace: 0, referralCount: 0,
+    createdAt: Date.now(), refCode, contestPoints: 0, topPlace: 0, referralCount: 0,
   };
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
   await env.WITHDRAWALS.put(`tg_user:${chatId}`, JSON.stringify({ username: login }));
-  await env.WITHDRAWALS.put(`refcode:${user.refCode}`, login);
+  await env.WITHDRAWALS.put(`refcode:${refCode}`, login);
   await invalidateUsersCache(env);
   return { user, isNew: true };
 }
@@ -1089,7 +1169,7 @@ async function handleStart(env, msg) {
   const { user, isNew } = await ensureAccount(env, msg.from, chatId);
 
   const payload = (msg.text || '').split(' ')[1] || '';
-  if (isNew && payload.startsWith('ref_')) {
+  if (payload.startsWith('ref_') && !user.referredBy) {
     const refCode = payload.slice(4).toUpperCase();
     const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
     if (ownerUsername && ownerUsername.toLowerCase() !== user.username.toLowerCase()) {
@@ -1116,7 +1196,7 @@ async function handleStart(env, msg) {
         const owner = JSON.parse(ownerRaw);
         if (owner.telegramChatId) {
           const refName = user.telegramUsername ? '@' + user.telegramUsername : (user.telegramFirstName || user.username);
-          await sendSafe(env, 'sendMessage', {
+          const res = await sendSafe(env, 'sendMessage', {
             chat_id: owner.telegramChatId,
             parse_mode: 'HTML',
             text:
@@ -1124,6 +1204,9 @@ async function handleStart(env, msg) {
               `${emoji('5877530150345641603', '👤')}<b>У вас новый реферал ${esc(refName)}</b>\n` +
               `${emoji('5879770735999717115', '👤')}<b>Количество ваших рефералов: ${totalRefs}</b>`
           });
+          if (!res.ok) console.error('Referral notify failed:', owner.telegramChatId, res.description);
+        } else {
+          await notifyAdmin(env, `⚠️ Реферал ${esc(user.username)} привязан к ${esc(ownerUsername)}, но у реферера нет telegramChatId — уведомление не отправлено.`);
         }
       }
     }
