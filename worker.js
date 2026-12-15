@@ -1,5 +1,6 @@
 // ═══════════════════════════════════════════════════════════
-// CLOUDFLARE WORKER — ServerInvest API (v3.5: кэш + миграция + ручные рефералы/очки + надёжные реф-ключи)
+// CLOUDFLARE WORKER — ServerInvest API
+// v3.6: кэш + миграция + ручные рефералы/очки + надёжные refcode + /gifts copy_text
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -512,7 +513,6 @@ export default {
           if (points !== undefined) user.contestPoints = Number(points) || 0;
           if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
           if (refs !== undefined) user.referralCount = Math.max(0, Number(refs) || 0);
-          // Гарантируем наличие refCode и ключа refcode:
           if (!user.refCode) {
             let code = generateRefCode(user.username);
             let tries = 0;
@@ -597,7 +597,7 @@ export default {
         return json({ ok: true, total: users.length, updated });
       }
 
-      // ── МИГРАЦИЯ REFCODE (новая) ──
+      // ── МИГРАЦИЯ REFCODE ──
       if (path === '/api/admin/migrate-refcodes' && request.method === 'POST') {
         const users = await listByPrefix(env, 'user:');
         let created = 0, fixed = 0;
@@ -1126,7 +1126,6 @@ async function ensureAccount(env, from, chatId) {
       let changed = false;
       if (user.telegramUsername !== (from.username || '')) { user.telegramUsername = from.username || ''; changed = true; }
       if (user.telegramFirstName !== (from.first_name || '')) { user.telegramFirstName = from.first_name || ''; changed = true; }
-      // Гарантируем наличие refCode и ключа refcode:
       if (!user.refCode) {
         let code = generateRefCode(user.username);
         let tries = 0;
@@ -1141,7 +1140,6 @@ async function ensureAccount(env, from, chatId) {
       if (changed) await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
       return { user, isNew: false };
     }
-    // Пользователь удалён, но tg_user остался — чистим
     await env.WITHDRAWALS.delete(`tg_user:${chatId}`);
   }
   const base = from.username || `user_${chatId}`;
@@ -1374,6 +1372,7 @@ async function handleUpdate(env, update) {
     return say('<b>Админ-панель</b>', [[{ text: '📣 Создать рассылку', callback_data: 'bc_new' }]]);
   }
 
+  // /gifts — с кнопкой copy_text
   if (command === '/gifts') {
     const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
     if (!linkRaw) return say('Аккаунт не привязан. Напишите /start');
@@ -1381,16 +1380,45 @@ async function handleUpdate(env, update) {
     const userRaw = await env.WITHDRAWALS.get(`user:${username.toLowerCase()}`);
     if (!userRaw) return say('Аккаунт не найден. Напишите /start');
     const user = JSON.parse(userRaw);
+
+    let refCode = user.refCode;
+    if (!refCode) {
+      refCode = generateRefCode(user.username);
+      let tries = 0;
+      while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) {
+        refCode = generateRefCode(user.username);
+        tries++;
+      }
+      user.refCode = refCode;
+      await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
+    }
+    const existingRef = await env.WITHDRAWALS.get(`refcode:${refCode}`);
+    if (!existingRef) await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
+
     const refs = Number(user.referralCount) || 0;
     const points = Number(user.contestPoints) || 0;
     const place = await getContestPlace(env, user);
+    const refLink = `https://t.me/serverinvestapp?start=ref_${refCode}`;
+
     return sendSafe(env, 'sendMessage', {
-      chat_id: chatId, parse_mode: 'HTML',
+      chat_id: chatId,
+      parse_mode: 'HTML',
       text:
         `${emoji('5976406997648548203', '🎁')}<b>GIFTS FROM SERVER INVEST </b>\n\n` +
         `${emoji('5944970130554359187', '👥')}<b>Referral: ${refs}</b>\n` +
         `${emoji('5874948844935974490', '⭐️')}<b>Points: ${points}</b>\n\n` +
-        `${emoji('5846008814129649022', '👥')}<b>Place in the top: ${place}</b>`
+        `${emoji('5846008814129649022', '👥')}<b>Place in the top: ${place}</b>\n\n` +
+        `${emoji('5879585266426973039', '🔗')}<b>Ваша реферальная ссылка:</b>\n` +
+        `<code>${esc(refLink)}</code>`,
+      reply_markup: {
+        inline_keyboard: [[
+          {
+            text: '📋 Скопировать ссылку',
+            copy_text: { text: refLink },
+            style: 'primary'
+          }
+        ]]
+      }
     });
   }
 
