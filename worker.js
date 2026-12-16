@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.8: единый cron */10, авто-фейки конкурса, оптимизация KV list,
-//       ежедневное начисление в 21:05 UTC (00:05 МСК)
+// v3.9: идемпотентное ежедневное начисление (без двойных списаний),
+//       единый cron */10, авто-фейки конкурса, оптимизация KV list
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -834,15 +834,14 @@ export default {
 
   async scheduled(event, env, ctx) {
     // Единый cron: */10 * * * *
-    // 21:05 UTC = 00:05 МСК — ежедневное начисление
+    // 21:00 UTC = 00:00 МСК — ежедневное начисление
     const now = new Date();
-    const isDailyTime = now.getUTCHours() === 21 && now.getUTCMinutes() === 5;
+    const isDailyTime = now.getUTCHours() === 21 && now.getUTCMinutes() === 0;
     if (isDailyTime) {
       ctx.waitUntil(accrueDailyIncome(env));
     } else {
       ctx.waitUntil(handleContestFakes(env));
     }
-    // Очередь рассылки — тоже можно подхватывать тут
     ctx.waitUntil(processQueue(env));
   }
 };
@@ -1026,45 +1025,72 @@ async function hmacHex(secret, data) {
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (в 21:05 UTC = 00:05 МСК) ──
+// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (идемпотентное) ──
 async function accrueDailyIncome(env) {
-  console.log("Запуск ежедневного начисления...");
-  const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const now = new Date();
+  const dayStr = now.toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
+  const dayKey = `daily_income_done:${dayStr}`;
+
+  // Глобальный флаг: уже начисляли сегодня?
+  if (await env.WITHDRAWALS.get(dayKey)) {
+    console.log('accrueDailyIncome: already done for', dayStr, '— skip');
+    return;
+  }
+
+  console.log('accrueDailyIncome START', now.toISOString());
+  const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const dateStr = now.toLocaleDateString('ru-RU');
   const E_MONEY = "5811989245761426317";
   const E_DATE = "5987929428536075624";
   const E_SERVER = "5931415565955503486";
   const E_INCOME = "5987880246865565644";
   const E_GIFT = "5985472565508838112";
+
   for (const key of list.keys) {
     const raw = await env.WITHDRAWALS.get(key.name);
     if (!raw) continue;
     const user = JSON.parse(raw);
     if (!user.telegramChatId) continue;
     if (!user.servers || user.servers.length === 0) continue;
+
+    // Персональный флаг: начисляли ли уже этому юзеру сегодня?
+    const userDayKey = `daily_income_user:${user.username.toLowerCase()}:${dayStr}`;
+    if (await env.WITHDRAWALS.get(userDayKey)) continue;
+
     let dailyIncome = 0, rentedCount = 0;
-    user.servers.forEach(s => { if (s.status === 'rented') { dailyIncome += Number(s.dailyIncome) || 0; rentedCount++; } });
+    user.servers.forEach(s => {
+      if (s.status === 'rented') {
+        dailyIncome += Number(s.dailyIncome) || 0;
+        rentedCount++;
+      }
+    });
+
     if (dailyIncome > 0) {
       user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
       user.transactions = user.transactions || [];
       user.transactions.push({ title: 'Ежедневное начисление', amount: dailyIncome, positive: true, date: dateStr });
       if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
       await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
+      await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
+
       const message =
         `<tg-emoji emoji-id="${E_MONEY}">💰</tg-emoji><b>Ежедневное начисление:</b>\n` +
         `<tg-emoji emoji-id="${E_DATE}">📅</tg-emoji><b>Дата:</b> ${dateStr}\n` +
         `<tg-emoji emoji-id="${E_SERVER}">🤖</tg-emoji><b>Серверов:</b> ${rentedCount}\n` +
         `<tg-emoji emoji-id="${E_INCOME}">📈</tg-emoji><b>Доход:</b> +${dailyIncome.toLocaleString('ru-RU')} ₽\n\n` +
         `<tg-emoji emoji-id="${E_GIFT}">🎁</tg-emoji><b>Ваш баланс:</b> ${user.balance.toLocaleString('ru-RU')} ₽`;
+
       await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: user.telegramChatId, text: message, parse_mode: 'HTML' })
       });
     }
   }
+
+  // Глобальный флаг на 2 дня (чтобы не начислить повторно при повторном запуске cron)
+  await env.WITHDRAWALS.put(dayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
   await invalidateUsersCache(env);
-  console.log("Начисление завершено.");
+  console.log('accrueDailyIncome END', new Date().toISOString());
 }
 
 // ── ФЕЙКОВЫЕ УЧАСТНИКИ КОНКУРСА ──
@@ -1089,7 +1115,6 @@ async function handleContestFakes(env) {
 
 async function spawnFakeContestUser(env) {
   try {
-    // Используем кэш пользователей — сокращает list-запросы
     const realUsers = await getCachedUsers(env);
     const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
     let fake = fakeRaw ? JSON.parse(fakeRaw) : [];
@@ -1144,7 +1169,6 @@ async function spawnFakeContestUser(env) {
       fake = fake.slice(0, MAX_FAKE);
     }
     await env.WITHDRAWALS.put('contest_fake', JSON.stringify(fake));
-    // не сбрасываем кэш лидерборда — пусть живёт свои 10 минут
     await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
     console.log('Fake spawned:', newFake.name, 'points:', newPoints, 'total:', fake.length);
   } catch (e) {
