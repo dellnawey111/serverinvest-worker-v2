@@ -1,8 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.12: + bumpActiveReferrals с двумя уведомлениями (реф + депозит)
-//        + autoBump, bumpInterval 5/15, bumpReward +10₽/+5б
-//        + idempotent daily income + auto fake contest users
+// v3.13: авто-фейки и накрутка отключены (старые данные сохранены),
+//        ежедневное начисление идемпотентное, рассылка, бот
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -857,11 +856,14 @@ export default {
       ctx.waitUntil(accrueDailyIncome(env));
     }
 
-    if (minutes % 10 === 0) {
-      ctx.waitUntil(handleContestFakes(env));
-    }
+    // Автоматическое создание фейков отключено
+    // if (minutes % 10 === 0) {
+    //   ctx.waitUntil(handleContestFakes(env));
+    // }
 
-    ctx.waitUntil(bumpActiveReferrals(env));
+    // Накрутка рефералов отключена
+    // ctx.waitUntil(bumpActiveReferrals(env));
+
     ctx.waitUntil(processQueue(env));
   }
 };
@@ -1101,7 +1103,7 @@ async function accrueDailyIncome(env) {
   console.log('accrueDailyIncome END', new Date().toISOString());
 }
 
-// ── ФЕЙКОВЫЕ УЧАСТНИКИ КОНКУРСА ──
+// ── ФЕЙКОВЫЕ УЧАСТНИКИ КОНКУРСА (не вызывается автоматически) ──
 async function handleContestFakes(env) {
   try {
     const now = Date.now();
@@ -1184,7 +1186,7 @@ async function spawnFakeContestUser(env) {
   }
 }
 
-// ── НАКРУТКА РЕФЕРАЛОВ + УВЕДОМЛЕНИЯ ──
+// ── НАКРУТКА РЕФЕРАЛОВ (не вызывается автоматически) ──
 async function bumpActiveReferrals(env) {
   try {
     const now = new Date();
