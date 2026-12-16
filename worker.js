@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.9: идемпотентное ежедневное начисление (без двойных списаний),
-//       единый cron */10, авто-фейки конкурса, оптимизация KV list
+// v3.11: + bumpActiveReferrals (autoBump, bumpInterval 5/15, bumpReward +10₽/+5б)
+//        + idempotent daily income + auto fake contest users
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -474,6 +474,22 @@ export default {
         return json({ ok: true, users: result });
       }
 
+      // ── НОВЫЙ ЭНДПОИНТ: накрутка рефералов ──
+      if (path === '/api/admin/user/autobump' && request.method === 'POST') {
+        const { username, enabled, interval, reward } = await request.json();
+        if (!username) return json({ error: 'username required' }, 400);
+        const userKey = `user:${username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(raw);
+        if (enabled !== undefined) user.autoBump = !!enabled;
+        if (interval !== undefined) user.bumpInterval = (Number(interval) === 5) ? 5 : 15;
+        if (reward !== undefined) user.bumpReward = !!reward;
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
+        return json({ ok: true, autoBump: !!user.autoBump, bumpInterval: user.bumpInterval || 15, bumpReward: !!user.bumpReward });
+      }
+
       if (path === '/api/admin/user' && request.method === 'POST') {
         const { username, password, balance, id, displayName, refs, points, topPlace } = await request.json();
         const userKey = `user:${username.toLowerCase()}`;
@@ -833,15 +849,25 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Единый cron: */10 * * * *
-    // 21:00 UTC = 00:00 МСК — ежедневное начисление
+    // Единый cron: */5 * * * *
     const now = new Date();
-    const isDailyTime = now.getUTCHours() === 21 && now.getUTCMinutes() === 0;
-    if (isDailyTime) {
+    const minutes = now.getUTCMinutes();
+    const hours = now.getUTCHours();
+
+    // 21:00 UTC = 00:00 МСК — ежедневное начисление
+    if (hours === 21 && minutes === 0) {
       ctx.waitUntil(accrueDailyIncome(env));
-    } else {
+    }
+
+    // Фейки конкурса — раз в 10 минут (0,10,20,30,40,50)
+    if (minutes % 10 === 0) {
       ctx.waitUntil(handleContestFakes(env));
     }
+
+    // Накрутка рефералов — каждый запуск (раз в 5 минут), внутри проверяется интервал пользователя
+    ctx.waitUntil(bumpActiveReferrals(env));
+
+    // Очередь рассылки
     ctx.waitUntil(processQueue(env));
   }
 };
@@ -1028,15 +1054,12 @@ async function hmacHex(secret, data) {
 // ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (идемпотентное) ──
 async function accrueDailyIncome(env) {
   const now = new Date();
-  const dayStr = now.toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
+  const dayStr = now.toISOString().slice(0, 10);
   const dayKey = `daily_income_done:${dayStr}`;
-
-  // Глобальный флаг: уже начисляли сегодня?
   if (await env.WITHDRAWALS.get(dayKey)) {
     console.log('accrueDailyIncome: already done for', dayStr, '— skip');
     return;
   }
-
   console.log('accrueDailyIncome START', now.toISOString());
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const dateStr = now.toLocaleDateString('ru-RU');
@@ -1045,18 +1068,14 @@ async function accrueDailyIncome(env) {
   const E_SERVER = "5931415565955503486";
   const E_INCOME = "5987880246865565644";
   const E_GIFT = "5985472565508838112";
-
   for (const key of list.keys) {
     const raw = await env.WITHDRAWALS.get(key.name);
     if (!raw) continue;
     const user = JSON.parse(raw);
     if (!user.telegramChatId) continue;
     if (!user.servers || user.servers.length === 0) continue;
-
-    // Персональный флаг: начисляли ли уже этому юзеру сегодня?
     const userDayKey = `daily_income_user:${user.username.toLowerCase()}:${dayStr}`;
     if (await env.WITHDRAWALS.get(userDayKey)) continue;
-
     let dailyIncome = 0, rentedCount = 0;
     user.servers.forEach(s => {
       if (s.status === 'rented') {
@@ -1064,7 +1083,6 @@ async function accrueDailyIncome(env) {
         rentedCount++;
       }
     });
-
     if (dailyIncome > 0) {
       user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
       user.transactions = user.transactions || [];
@@ -1072,22 +1090,18 @@ async function accrueDailyIncome(env) {
       if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
       await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
       await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
-
       const message =
         `<tg-emoji emoji-id="${E_MONEY}">💰</tg-emoji><b>Ежедневное начисление:</b>\n` +
         `<tg-emoji emoji-id="${E_DATE}">📅</tg-emoji><b>Дата:</b> ${dateStr}\n` +
         `<tg-emoji emoji-id="${E_SERVER}">🤖</tg-emoji><b>Серверов:</b> ${rentedCount}\n` +
         `<tg-emoji emoji-id="${E_INCOME}">📈</tg-emoji><b>Доход:</b> +${dailyIncome.toLocaleString('ru-RU')} ₽\n\n` +
         `<tg-emoji emoji-id="${E_GIFT}">🎁</tg-emoji><b>Ваш баланс:</b> ${user.balance.toLocaleString('ru-RU')} ₽`;
-
       await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: user.telegramChatId, text: message, parse_mode: 'HTML' })
       });
     }
   }
-
-  // Глобальный флаг на 2 дня (чтобы не начислить повторно при повторном запуске cron)
   await env.WITHDRAWALS.put(dayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
   await invalidateUsersCache(env);
   console.log('accrueDailyIncome END', new Date().toISOString());
@@ -1173,6 +1187,41 @@ async function spawnFakeContestUser(env) {
     console.log('Fake spawned:', newFake.name, 'points:', newPoints, 'total:', fake.length);
   } catch (e) {
     console.error('spawnFakeContestUser error:', e.message);
+  }
+}
+
+// ── НАКРУТКА РЕФЕРАЛОВ ──
+async function bumpActiveReferrals(env) {
+  try {
+    const now = new Date();
+    const minutes = now.getUTCMinutes();
+    const users = await getCachedUsers(env);
+    let updated = 0;
+    for (const u of users) {
+      if (!u || !u.username) continue;
+      if (!u.autoBump) continue;
+      const refs = Number(u.referralCount) || 0;
+      if (refs < 1) continue;
+      const interval = Number(u.bumpInterval) || 15;
+      if (interval === 15 && minutes % 15 !== 0) continue;
+      if (interval === 5 && minutes % 5 !== 0) continue;
+      u.referralCount = refs + 1;
+      if (u.bumpReward) {
+        u.balance = Math.round(((Number(u.balance) || 0) + 10) * 100) / 100;
+        u.contestPoints = Math.round(((Number(u.contestPoints) || 0) + 5) * 100) / 100;
+        u.transactions = u.transactions || [];
+        u.transactions.push({ title: 'Накрутка реферала', amount: 10, positive: true, date: new Date().toLocaleString('ru-RU') });
+        if (u.transactions.length > 200) u.transactions = u.transactions.slice(-200);
+      }
+      await env.WITHDRAWALS.put(`user:${u.username.toLowerCase()}`, JSON.stringify(u));
+      updated++;
+    }
+    if (updated > 0) {
+      await invalidateUsersCache(env);
+      console.log(`bumpActiveReferrals: bumped ${updated} users`);
+    }
+  } catch (e) {
+    console.error('bumpActiveReferrals error:', e.message);
   }
 }
 
