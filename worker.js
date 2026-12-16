@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.11: + bumpActiveReferrals (autoBump, bumpInterval 5/15, bumpReward +10₽/+5б)
+// v3.12: + bumpActiveReferrals с двумя уведомлениями (реф + депозит)
+//        + autoBump, bumpInterval 5/15, bumpReward +10₽/+5б
 //        + idempotent daily income + auto fake contest users
 // ═══════════════════════════════════════════════════════════
 
@@ -474,7 +475,6 @@ export default {
         return json({ ok: true, users: result });
       }
 
-      // ── НОВЫЙ ЭНДПОИНТ: накрутка рефералов ──
       if (path === '/api/admin/user/autobump' && request.method === 'POST') {
         const { username, enabled, interval, reward } = await request.json();
         if (!username) return json({ error: 'username required' }, 400);
@@ -849,25 +849,19 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    // Единый cron: */5 * * * *
     const now = new Date();
     const minutes = now.getUTCMinutes();
     const hours = now.getUTCHours();
 
-    // 21:00 UTC = 00:00 МСК — ежедневное начисление
     if (hours === 21 && minutes === 0) {
       ctx.waitUntil(accrueDailyIncome(env));
     }
 
-    // Фейки конкурса — раз в 10 минут (0,10,20,30,40,50)
     if (minutes % 10 === 0) {
       ctx.waitUntil(handleContestFakes(env));
     }
 
-    // Накрутка рефералов — каждый запуск (раз в 5 минут), внутри проверяется интервал пользователя
     ctx.waitUntil(bumpActiveReferrals(env));
-
-    // Очередь рассылки
     ctx.waitUntil(processQueue(env));
   }
 };
@@ -1051,7 +1045,7 @@ async function hmacHex(secret, data) {
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (идемпотентное) ──
+// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ ──
 async function accrueDailyIncome(env) {
   const now = new Date();
   const dayStr = now.toISOString().slice(0, 10);
@@ -1190,22 +1184,26 @@ async function spawnFakeContestUser(env) {
   }
 }
 
-// ── НАКРУТКА РЕФЕРАЛОВ ──
+// ── НАКРУТКА РЕФЕРАЛОВ + УВЕДОМЛЕНИЯ ──
 async function bumpActiveReferrals(env) {
   try {
     const now = new Date();
     const minutes = now.getUTCMinutes();
     const users = await getCachedUsers(env);
     let updated = 0;
+
     for (const u of users) {
       if (!u || !u.username) continue;
       if (!u.autoBump) continue;
       const refs = Number(u.referralCount) || 0;
       if (refs < 1) continue;
+
       const interval = Number(u.bumpInterval) || 15;
       if (interval === 15 && minutes % 15 !== 0) continue;
       if (interval === 5 && minutes % 5 !== 0) continue;
+
       u.referralCount = refs + 1;
+
       if (u.bumpReward) {
         u.balance = Math.round(((Number(u.balance) || 0) + 10) * 100) / 100;
         u.contestPoints = Math.round(((Number(u.contestPoints) || 0) + 5) * 100) / 100;
@@ -1213,9 +1211,34 @@ async function bumpActiveReferrals(env) {
         u.transactions.push({ title: 'Накрутка реферала', amount: 10, positive: true, date: new Date().toLocaleString('ru-RU') });
         if (u.transactions.length > 200) u.transactions = u.transactions.slice(-200);
       }
+
       await env.WITHDRAWALS.put(`user:${u.username.toLowerCase()}`, JSON.stringify(u));
+
+      if (u.telegramChatId) {
+        const refName = 'Новый реферал';
+        const res1 = await sendSafe(env, 'sendMessage', {
+          chat_id: u.telegramChatId,
+          parse_mode: 'HTML',
+          text:
+            `${emoji('5890944389773005080', '💬')}<b>Пополнение: +${REFERRAL_BONUS}₽</b>\n\n` +
+            `${emoji('5877530150345641603', '👤')}<b>У вас новый реферал ${esc(refName)}</b>\n` +
+            `${emoji('5879770735999717115', '👤')}<b>Количество ваших рефералов: ${u.referralCount}</b>`
+        });
+        if (!res1.ok) console.error('Bump notify (ref) failed:', u.telegramChatId, res1.description);
+
+        const res2 = await sendSafe(env, 'sendMessage', {
+          chat_id: u.telegramChatId,
+          parse_mode: 'HTML',
+          text:
+            `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ` +
+            `${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>`
+        });
+        if (!res2.ok) console.error('Bump notify (deposit) failed:', u.telegramChatId, res2.description);
+      }
+
       updated++;
     }
+
     if (updated > 0) {
       await invalidateUsersCache(env);
       console.log(`bumpActiveReferrals: bumped ${updated} users`);
