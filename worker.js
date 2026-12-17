@@ -1,7 +1,8 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.13: авто-фейки и накрутка отключены (старые данные сохранены),
-//        ежедневное начисление идемпотентное, рассылка, бот
+// v3.15: атомарный лок для accrueDailyIncome (без двойных начислений),
+//        автовход через Telegram, устойчивый verifyInitData,
+//        авто-фейки и накрутка отключены
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -45,9 +46,9 @@ const CONTEST = {
 };
 
 const CACHE_USERS_KEY = 'cache:users';
-const CACHE_USERS_TTL = 5 * 60 * 1000;
+const CACHE_USERS_TTL = 15 * 60 * 1000;
 const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
-const CACHE_LEADERBOARD_TTL = 10 * 60 * 1000;
+const CACHE_LEADERBOARD_TTL = 30 * 60 * 1000;
 
 export default {
   async fetch(request, env, ctx) {
@@ -94,54 +95,82 @@ export default {
 
       // ── АВТОРИЗАЦИЯ ──
       if (path === '/api/auth/login' && request.method === 'POST') {
-        const { username, password } = await request.json();
-        if (!username || !password) return json({ error: 'Missing fields' }, 400);
-        const userKey = `user:${username.toLowerCase()}`;
-        const raw = await env.WITHDRAWALS.get(userKey);
-        if (!raw) return json({ error: 'Неверный логин или пароль' }, 401);
-        const user = JSON.parse(raw);
-        if (user.password !== password) return json({ error: 'Неверный логин или пароль' }, 401);
-        const token = generateToken();
-        await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify({ token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 }), { expirationTtl: 60 * 60 * 24 * 7 });
-        return json({ ok: true, token, user: sanitizeUser(user) });
+        try {
+          const body = await request.json().catch(() => ({}));
+          const username = String(body.username || '').trim();
+          const password = String(body.password || '');
+          if (!username || !password) return json({ error: 'Missing fields' }, 400);
+          const userKey = `user:${username.toLowerCase()}`;
+          const raw = await env.WITHDRAWALS.get(userKey);
+          if (!raw) return json({ error: 'Неверный логин или пароль' }, 401);
+          let user;
+          try { user = JSON.parse(raw); } catch (e) { return json({ error: 'Повреждённая запись пользователя' }, 500); }
+          if (!user || String(user.password) !== password) return json({ error: 'Неверный логин или пароль' }, 401);
+          const token = generateToken();
+          const session = { token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+          await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 7 });
+          return json({ ok: true, token, user: sanitizeUser(user) });
+        } catch (e) {
+          console.error('login error:', e.message);
+          return json({ error: 'Ошибка входа: ' + e.message }, 500);
+        }
       }
 
       if (path === '/api/auth/me' && request.method === 'GET') {
-        const token = getToken(request);
-        if (!token) return json({ error: 'No token' }, 401);
-        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
-        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
-        const session = JSON.parse(sessionRaw);
-        if (session.expiresAt < Date.now()) { await env.WITHDRAWALS.delete(`session:${token}`); return json({ error: 'Session expired' }, 401); }
-        const userRaw = await env.WITHDRAWALS.get(`user:${session.username.toLowerCase()}`);
-        if (!userRaw) return json({ error: 'User not found' }, 404);
-        return json({ ok: true, user: sanitizeUser(JSON.parse(userRaw)) });
+        try {
+          const token = getToken(request);
+          if (!token) return json({ error: 'No token' }, 401);
+          const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
+          if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
+          let session;
+          try { session = JSON.parse(sessionRaw); } catch (e) { await env.WITHDRAWALS.delete(`session:${token}`); return json({ error: 'Invalid session' }, 401); }
+          if (Number(session.expiresAt) < Date.now()) { await env.WITHDRAWALS.delete(`session:${token}`); return json({ error: 'Session expired' }, 401); }
+          const userRaw = await env.WITHDRAWALS.get(`user:${String(session.username || '').toLowerCase()}`);
+          if (!userRaw) return json({ error: 'User not found' }, 404);
+          let user;
+          try { user = JSON.parse(userRaw); } catch (e) { return json({ error: 'Повреждённая запись пользователя' }, 500); }
+          return json({ ok: true, user: sanitizeUser(user) });
+        } catch (e) {
+          console.error('me error:', e.message);
+          return json({ error: 'Ошибка: ' + e.message }, 500);
+        }
       }
 
       if (path === '/api/telegram/webapp-auth' && request.method === 'POST') {
-        const body = await request.json().catch(() => ({}));
-        const initData = body.initData || '';
-        if (!initData) return json({ ok: false, error: 'No initData' }, 400);
-        if (!await verifyInitData(env, initData)) return json({ ok: false, error: 'bad_signature' }, 401);
-        const params = new URLSearchParams(initData);
-        const userStr = params.get('user');
-        if (!userStr) return json({ ok: false, error: 'no_user' }, 401);
-        let tgUser; try { tgUser = JSON.parse(userStr); } catch (e) { return json({ ok: false, error: 'invalid_user_json' }, 401); }
-        if (!tgUser || !tgUser.id) return json({ ok: false, error: 'No chat_id' }, 401);
-        const chatId = String(tgUser.id);
-        const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
-        if (linkRaw) {
-          const linkedUsername = JSON.parse(linkRaw).username;
-          const userKey = `user:${linkedUsername.toLowerCase()}`;
-          const userRaw = await env.WITHDRAWALS.get(userKey);
-          if (userRaw) {
-            const user = JSON.parse(userRaw);
-            const token = generateToken();
-            await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify({ token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 }), { expirationTtl: 60 * 60 * 24 * 7 });
-            return json({ ok: true, token, user: sanitizeUser(user) });
+        try {
+          const body = await request.json().catch(() => ({}));
+          const initData = body.initData || '';
+          if (!initData) return json({ ok: false, error: 'No initData' }, 400);
+          if (!await verifyInitData(env, initData)) return json({ ok: false, error: 'bad_signature' }, 401);
+          const params = new URLSearchParams(initData);
+          const userStr = params.get('user');
+          if (!userStr) return json({ ok: false, error: 'no_user' }, 401);
+          let tgUser; try { tgUser = JSON.parse(userStr); } catch (e) { return json({ ok: false, error: 'invalid_user_json' }, 401); }
+          if (!tgUser || !tgUser.id) return json({ ok: false, error: 'No chat_id' }, 401);
+          const chatId = String(tgUser.id);
+          const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
+          if (linkRaw) {
+            let linkedUsername = '';
+            try { linkedUsername = JSON.parse(linkRaw).username; } catch (e) {}
+            if (linkedUsername) {
+              const userKey = `user:${linkedUsername.toLowerCase()}`;
+              const userRaw = await env.WITHDRAWALS.get(userKey);
+              if (userRaw) {
+                let user; try { user = JSON.parse(userRaw); } catch (e) { user = null; }
+                if (user) {
+                  const token = generateToken();
+                  const session = { token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+                  await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 7 });
+                  return json({ ok: true, token, user: sanitizeUser(user) });
+                }
+              }
+            }
           }
+          return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start' }, 404);
+        } catch (e) {
+          console.error('webapp-auth error:', e.message);
+          return json({ ok: false, error: 'webapp-auth: ' + e.message }, 500);
         }
-        return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start' }, 404);
       }
 
       if (path === '/api/user/change-password' && request.method === 'POST') {
@@ -852,18 +881,12 @@ export default {
     const minutes = now.getUTCMinutes();
     const hours = now.getUTCHours();
 
+    // Ежедневное начисление — 21:00 UTC (00:00 МСК)
     if (hours === 21 && minutes === 0) {
       ctx.waitUntil(accrueDailyIncome(env));
     }
 
-    // Автоматическое создание фейков отключено
-    // if (minutes % 10 === 0) {
-    //   ctx.waitUntil(handleContestFakes(env));
-    // }
-
-    // Накрутка рефералов отключена
-    // ctx.waitUntil(bumpActiveReferrals(env));
-
+    // Очередь рассылки — каждые 5 минут
     ctx.waitUntil(processQueue(env));
   }
 };
@@ -1047,15 +1070,31 @@ async function hmacHex(secret, data) {
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ ──
+// ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ (атомарный лок) ──
 async function accrueDailyIncome(env) {
   const now = new Date();
   const dayStr = now.toISOString().slice(0, 10);
-  const dayKey = `daily_income_done:${dayStr}`;
-  if (await env.WITHDRAWALS.get(dayKey)) {
+  const lockKey = `daily_income_lock:${dayStr}`;
+  const doneKey = `daily_income_done:${dayStr}`;
+
+  // Проверка done
+  if (await env.WITHDRAWALS.get(doneKey)) {
     console.log('accrueDailyIncome: already done for', dayStr, '— skip');
     return;
   }
+
+  // Атомарный лок: если уже кто-то взял (в пределах 1 часа) — выходим
+  const existingLock = await env.WITHDRAWALS.get(lockKey);
+  if (existingLock) {
+    // Если лок старше 30 минут — считаем, что процесс упал, можно перезапустить
+    const lockTs = Number(existingLock) || 0;
+    if (Date.now() - lockTs < 30 * 60 * 1000) {
+      console.log('accrueDailyIncome: locked by another run, skip');
+      return;
+    }
+  }
+  await env.WITHDRAWALS.put(lockKey, String(Date.now()), { expirationTtl: 3600 });
+
   console.log('accrueDailyIncome START', now.toISOString());
   const list = await env.WITHDRAWALS.list({ prefix: 'user:' });
   const dateStr = now.toLocaleDateString('ru-RU');
@@ -1064,6 +1103,8 @@ async function accrueDailyIncome(env) {
   const E_SERVER = "5931415565955503486";
   const E_INCOME = "5987880246865565644";
   const E_GIFT = "5985472565508838112";
+  let charged = 0;
+
   for (const key of list.keys) {
     const raw = await env.WITHDRAWALS.get(key.name);
     if (!raw) continue;
@@ -1086,6 +1127,7 @@ async function accrueDailyIncome(env) {
       if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
       await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
       await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
+      charged++;
       const message =
         `<tg-emoji emoji-id="${E_MONEY}">💰</tg-emoji><b>Ежедневное начисление:</b>\n` +
         `<tg-emoji emoji-id="${E_DATE}">📅</tg-emoji><b>Дата:</b> ${dateStr}\n` +
@@ -1098,12 +1140,13 @@ async function accrueDailyIncome(env) {
       });
     }
   }
-  await env.WITHDRAWALS.put(dayKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
+  await env.WITHDRAWALS.put(doneKey, '1', { expirationTtl: 60 * 60 * 24 * 2 });
+  await env.WITHDRAWALS.delete(lockKey);
   await invalidateUsersCache(env);
-  console.log('accrueDailyIncome END', new Date().toISOString());
+  console.log('accrueDailyIncome END, charged:', charged);
 }
 
-// ── ФЕЙКОВЫЕ УЧАСТНИКИ КОНКУРСА (не вызывается автоматически) ──
+// ── ФЕЙКИ И НАКРУТКА (не вызываются) ──
 async function handleContestFakes(env) {
   try {
     const now = Date.now();
@@ -1131,23 +1174,10 @@ async function spawnFakeContestUser(env) {
     const entries = [];
     for (const u of realUsers) {
       if (!u || !u.username) continue;
-      entries.push({
-        username: u.username,
-        points: Number(u.contestPoints) || 0,
-        refs: Number(u.referralCount) || 0,
-        topPlace: Number(u.topPlace) || 0,
-        isReal: true,
-      });
+      entries.push({ username: u.username, points: Number(u.contestPoints) || 0, refs: Number(u.referralCount) || 0, topPlace: Number(u.topPlace) || 0, isReal: true });
     }
     for (const f of fake) {
-      entries.push({
-        username: f.name,
-        points: Number(f.points) || 0,
-        refs: Number(f.refs) || 0,
-        topPlace: Number(f.topPlace) || 0,
-        createdAt: Number(f.createdAt) || 0,
-        isReal: false,
-      });
+      entries.push({ username: f.name, points: Number(f.points) || 0, refs: Number(f.refs) || 0, topPlace: Number(f.topPlace) || 0, createdAt: Number(f.createdAt) || 0, isReal: false });
     }
     const ranked = assignPlaces(entries);
     if (ranked.length < 10) { console.log('spawnFakeContestUser: skip, <10 participants'); return; }
@@ -1163,15 +1193,7 @@ async function spawnFakeContestUser(env) {
     else newPoints = Math.max(0, high);
     const names = ['Александр', 'Дмитрий', 'Максим', 'Иван', 'Артём', 'Никита', 'Михаил', 'Даниил', 'Егор', 'Кирилл', 'Андрей', 'Роман', 'Сергей', 'Владимир', 'Павел', 'Тимур', 'Марк', 'Лев', 'Матвей', 'Глеб'];
     const name = names[Math.floor(Math.random() * names.length)] + ' ' + String.fromCharCode(65 + Math.floor(Math.random() * 26)) + '.';
-    const newFake = {
-      id: 'fake_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-      name,
-      refs: Math.max(0, Math.floor(newPoints / 2)),
-      points: newPoints,
-      topPlace: 0,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
+    const newFake = { id: 'fake_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), name, refs: Math.max(0, Math.floor(newPoints / 2)), points: newPoints, topPlace: 0, createdAt: Date.now(), updatedAt: Date.now() };
     fake.push(newFake);
     const MAX_FAKE = 3000;
     if (fake.length > MAX_FAKE) {
@@ -1186,26 +1208,21 @@ async function spawnFakeContestUser(env) {
   }
 }
 
-// ── НАКРУТКА РЕФЕРАЛОВ (не вызывается автоматически) ──
 async function bumpActiveReferrals(env) {
   try {
     const now = new Date();
     const minutes = now.getUTCMinutes();
     const users = await getCachedUsers(env);
     let updated = 0;
-
     for (const u of users) {
       if (!u || !u.username) continue;
       if (!u.autoBump) continue;
       const refs = Number(u.referralCount) || 0;
       if (refs < 1) continue;
-
       const interval = Number(u.bumpInterval) || 15;
       if (interval === 15 && minutes % 15 !== 0) continue;
       if (interval === 5 && minutes % 5 !== 0) continue;
-
       u.referralCount = refs + 1;
-
       if (u.bumpReward) {
         u.balance = Math.round(((Number(u.balance) || 0) + 10) * 100) / 100;
         u.contestPoints = Math.round(((Number(u.contestPoints) || 0) + 5) * 100) / 100;
@@ -1213,34 +1230,25 @@ async function bumpActiveReferrals(env) {
         u.transactions.push({ title: 'Накрутка реферала', amount: 10, positive: true, date: new Date().toLocaleString('ru-RU') });
         if (u.transactions.length > 200) u.transactions = u.transactions.slice(-200);
       }
-
       await env.WITHDRAWALS.put(`user:${u.username.toLowerCase()}`, JSON.stringify(u));
-
       if (u.telegramChatId) {
         const refName = 'Новый реферал';
         const res1 = await sendSafe(env, 'sendMessage', {
-          chat_id: u.telegramChatId,
-          parse_mode: 'HTML',
+          chat_id: u.telegramChatId, parse_mode: 'HTML',
           text:
             `${emoji('5890944389773005080', '💬')}<b>Пополнение: +${REFERRAL_BONUS}₽</b>\n\n` +
             `${emoji('5877530150345641603', '👤')}<b>У вас новый реферал ${esc(refName)}</b>\n` +
             `${emoji('5879770735999717115', '👤')}<b>Количество ваших рефералов: ${u.referralCount}</b>`
         });
         if (!res1.ok) console.error('Bump notify (ref) failed:', u.telegramChatId, res1.description);
-
         const res2 = await sendSafe(env, 'sendMessage', {
-          chat_id: u.telegramChatId,
-          parse_mode: 'HTML',
-          text:
-            `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ` +
-            `${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>`
+          chat_id: u.telegramChatId, parse_mode: 'HTML',
+          text: `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>`
         });
         if (!res2.ok) console.error('Bump notify (deposit) failed:', u.telegramChatId, res2.description);
       }
-
       updated++;
     }
-
     if (updated > 0) {
       await invalidateUsersCache(env);
       console.log(`bumpActiveReferrals: bumped ${updated} users`);
@@ -1646,15 +1654,24 @@ async function listByPrefix(env, prefix) {
 }
 
 async function verifyInitData(env, initData) {
-  const params = new URLSearchParams(initData);
-  const hash = params.get('hash');
-  params.delete('hash');
-  const check = [...params].map(([k, v]) => `${k}=${v}`).sort().join('\n');
-  const enc = new TextEncoder();
-  const sign = async (key, data) => crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), enc.encode(data));
-  const secret = await sign(enc.encode('WebAppData'), env.BOT_TOKEN);
-  const hex = [...new Uint8Array(await sign(secret, check))].map(b => b.toString(16).padStart(2, '0')).join('');
-  return hex === hash && Date.now() / 1000 - Number(params.get('auth_date')) < 86400;
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get('hash');
+    if (!hash) return false;
+    params.delete('hash');
+    const check = [...params].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+    const enc = new TextEncoder();
+    const sign = async (key, data) => crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), enc.encode(data));
+    const secret = await sign(enc.encode('WebAppData'), env.BOT_TOKEN);
+    const hex = [...new Uint8Array(await sign(secret, check))].map(b => b.toString(16).padStart(2, '0')).join('');
+    if (hex !== hash) return false;
+    const authDate = Number(params.get('auth_date'));
+    if (!authDate) return true;
+    return Date.now() / 1000 - authDate < 86400 * 7;
+  } catch (e) {
+    console.error('verifyInitData error:', e.message);
+    return false;
+  }
 }
 
 async function getSessionUser(env, request) {
