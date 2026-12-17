@@ -1,8 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.15: атомарный лок для accrueDailyIncome (без двойных начислений),
-//        автовход через Telegram, устойчивый verifyInitData,
-//        авто-фейки и накрутка отключены
+// v3.16: устойчивый verifyInitData (диагностика), корректный CORS,
+//        автовход через Telegram, атомарный лок ежедневного начисления
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -55,13 +54,25 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+    // CORS preflight для любого пути
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
 
     try {
-      if (!env.WITHDRAWALS) return json({ error: 'Не подключено хранилище: добавьте KV binding с именем WITHDRAWALS в настройках воркера' }, 500);
+      if (!env.WITHDRAWALS) {
+        return json({ error: 'Не подключено хранилище: добавьте KV binding с именем WITHDRAWALS' }, 500);
+      }
+
+      // Healthcheck
+      if (path === '/' && request.method === 'GET') {
+        return json({ ok: true, service: 'ServerInvest API', ts: Date.now() });
+      }
 
       if (path === '/webhook' && request.method === 'POST') {
-        if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) return new Response('Forbidden', { status: 403 });
+        if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== await webhookSecret(env)) {
+          return new Response('Forbidden', { status: 403 });
+        }
         const update = await request.json();
         try { await handleUpdate(env, update); } catch (e) { console.error('Bot error:', e.stack || e.message); }
         return new Response('ok');
@@ -82,12 +93,10 @@ export default {
         const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
         const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Бот подключён` }) : null;
-        const cispay = await fetch('https://api.cispay.app/store/capabilities', {
-          headers: { 'X-Shop-ID': env.CISPAY_SHOP_ID || '', 'X-Api-Key': env.CISPAY_API_KEY || '' },
-        }).then(async r => ({ status: r.status, data: await r.json() })).catch(e => ({ error: e.message }));
-        return json({ ok: set.ok, config, cispay, webhook: info.result, adminMessage: test && (test.ok || test.description) });
+        return json({ ok: set.ok, config, webhook: info.result, adminMessage: test && (test.ok || test.description) });
       }
 
+      // Проверка сессии админа
       if (path.startsWith('/api/admin/') && path !== '/api/admin/login') {
         const token = getToken(request);
         if (!token || !await env.WITHDRAWALS.get(`admin_session:${token}`)) return json({ error: 'Unauthorized' }, 401);
@@ -136,40 +145,58 @@ export default {
         }
       }
 
+      // ── АВТОВХОД ЧЕРЕЗ TELEGRAM ──
       if (path === '/api/telegram/webapp-auth' && request.method === 'POST') {
         try {
           const body = await request.json().catch(() => ({}));
           const initData = body.initData || '';
-          if (!initData) return json({ ok: false, error: 'No initData' }, 400);
-          if (!await verifyInitData(env, initData)) return json({ ok: false, error: 'bad_signature' }, 401);
+          if (!initData) return json({ ok: false, error: 'no_initdata', message: 'Откройте приложение через кнопку в боте' }, 400);
+
+          const verified = await verifyInitData(env, initData);
+          if (!verified.ok) {
+            return json({ ok: false, error: verified.error || 'bad_signature', message: verified.message || 'Не удалось проверить Telegram' }, 401);
+          }
+
           const params = new URLSearchParams(initData);
           const userStr = params.get('user');
           if (!userStr) return json({ ok: false, error: 'no_user' }, 401);
           let tgUser; try { tgUser = JSON.parse(userStr); } catch (e) { return json({ ok: false, error: 'invalid_user_json' }, 401); }
-          if (!tgUser || !tgUser.id) return json({ ok: false, error: 'No chat_id' }, 401);
+          if (!tgUser || !tgUser.id) return json({ ok: false, error: 'no_chat_id' }, 401);
+
           const chatId = String(tgUser.id);
           const linkRaw = await env.WITHDRAWALS.get(`tg_user:${chatId}`);
-          if (linkRaw) {
-            let linkedUsername = '';
-            try { linkedUsername = JSON.parse(linkRaw).username; } catch (e) {}
-            if (linkedUsername) {
-              const userKey = `user:${linkedUsername.toLowerCase()}`;
-              const userRaw = await env.WITHDRAWALS.get(userKey);
-              if (userRaw) {
-                let user; try { user = JSON.parse(userRaw); } catch (e) { user = null; }
-                if (user) {
-                  const token = generateToken();
-                  const session = { token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 };
-                  await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 7 });
-                  return json({ ok: true, token, user: sanitizeUser(user) });
-                }
-              }
-            }
+          if (!linkRaw) {
+            return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start боту и откройте приложение заново.' }, 404);
           }
-          return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start' }, 404);
+
+          let linkedUsername = '';
+          try { linkedUsername = JSON.parse(linkRaw).username; } catch (e) {}
+          if (!linkedUsername) {
+            return json({ ok: false, error: 'no_account', message: 'Аккаунт не привязан. Напишите /start боту.' }, 404);
+          }
+
+          const userKey = `user:${linkedUsername.toLowerCase()}`;
+          const userRaw = await env.WITHDRAWALS.get(userKey);
+          if (!userRaw) {
+            return json({ ok: false, error: 'no_account', message: 'Аккаунт не найден. Напишите /start боту.' }, 404);
+          }
+
+          let user; try { user = JSON.parse(userRaw); } catch (e) { return json({ ok: false, error: 'corrupted_user' }, 500); }
+
+          // Обновим профиль из Telegram
+          let changed = false;
+          if (tgUser.username && user.telegramUsername !== tgUser.username) { user.telegramUsername = tgUser.username; changed = true; }
+          if (tgUser.first_name && user.telegramFirstName !== tgUser.first_name) { user.telegramFirstName = tgUser.first_name; changed = true; }
+          if (user.telegramChatId !== chatId) { user.telegramChatId = chatId; changed = true; }
+          if (changed) await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+
+          const token = generateToken();
+          const session = { token, userId: user.id, username: user.username, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+          await env.WITHDRAWALS.put(`session:${token}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 7 });
+          return json({ ok: true, token, user: sanitizeUser(user) });
         } catch (e) {
-          console.error('webapp-auth error:', e.message);
-          return json({ ok: false, error: 'webapp-auth: ' + e.message }, 500);
+          console.error('webapp-auth error:', e.stack || e.message);
+          return json({ ok: false, error: 'server_error', message: 'Ошибка сервера: ' + e.message }, 500);
         }
       }
 
@@ -871,7 +898,7 @@ export default {
 
       return json({ error: 'Not found', path }, 404);
     } catch (err) {
-      console.error('Handler error:', err.message);
+      console.error('Handler error:', err.stack || err.message);
       return json({ error: err.message || 'Server error' }, 500);
     }
   },
@@ -892,7 +919,12 @@ export default {
 };
 
 // ── УТИЛИТЫ ──
-function json(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }); }
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  });
+}
 function getToken(request) { const auth = request.headers.get('Authorization'); return auth ? auth.replace('Bearer ', '').trim() : null; }
 function generateToken() { return 'tkn_' + Date.now() + '_' + Math.random().toString(36).slice(2, 12); }
 function sanitizeUser(user) { if (!user) return user; const copy = { ...user }; delete copy.password; return copy; }
@@ -1077,16 +1109,13 @@ async function accrueDailyIncome(env) {
   const lockKey = `daily_income_lock:${dayStr}`;
   const doneKey = `daily_income_done:${dayStr}`;
 
-  // Проверка done
   if (await env.WITHDRAWALS.get(doneKey)) {
     console.log('accrueDailyIncome: already done for', dayStr, '— skip');
     return;
   }
 
-  // Атомарный лок: если уже кто-то взял (в пределах 1 часа) — выходим
   const existingLock = await env.WITHDRAWALS.get(lockKey);
   if (existingLock) {
-    // Если лок старше 30 минут — считаем, что процесс упал, можно перезапустить
     const lockTs = Number(existingLock) || 0;
     if (Date.now() - lockTs < 30 * 60 * 1000) {
       console.log('accrueDailyIncome: locked by another run, skip');
@@ -1294,6 +1323,7 @@ async function ensureAccount(env, from, chatId) {
       let changed = false;
       if (user.telegramUsername !== (from.username || '')) { user.telegramUsername = from.username || ''; changed = true; }
       if (user.telegramFirstName !== (from.first_name || '')) { user.telegramFirstName = from.first_name || ''; changed = true; }
+      if (user.telegramChatId !== chatId) { user.telegramChatId = chatId; changed = true; }
       if (!user.refCode) {
         let code = generateRefCode(user.username);
         let tries = 0;
@@ -1653,24 +1683,52 @@ async function listByPrefix(env, prefix) {
   return items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
+/* ═══ УСТОЙЧИВАЯ ПРОВЕРКА initData ═══ */
 async function verifyInitData(env, initData) {
   try {
+    if (!env.BOT_TOKEN) {
+      console.error('verifyInitData: BOT_TOKEN is empty');
+      return { ok: false, error: 'server_config', message: 'BOT_TOKEN не задан в Worker' };
+    }
     const params = new URLSearchParams(initData);
     const hash = params.get('hash');
-    if (!hash) return false;
+    if (!hash) {
+      console.warn('verifyInitData: no hash in initData');
+      return { ok: false, error: 'no_hash', message: 'Откройте приложение через кнопку в боте' };
+    }
     params.delete('hash');
+    // Каноническая строка: отсортированные key=value через \n
     const check = [...params].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+
     const enc = new TextEncoder();
-    const sign = async (key, data) => crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), enc.encode(data));
+    const sign = async (keyBytes, dataStr) => crypto.subtle.sign(
+      'HMAC',
+      await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
+      enc.encode(dataStr)
+    );
+    // Секрет: HMAC_SHA256(key="WebAppData", data=BOT_TOKEN)
     const secret = await sign(enc.encode('WebAppData'), env.BOT_TOKEN);
-    const hex = [...new Uint8Array(await sign(secret, check))].map(b => b.toString(16).padStart(2, '0')).join('');
-    if (hex !== hash) return false;
+    const hex = [...new Uint8Array(await sign(secret, check))]
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+
+    if (hex !== hash) {
+      console.warn('verifyInitData: signature mismatch', {
+        got: hex.slice(0, 16), expected: hash.slice(0, 16),
+        botTokenPrefix: (env.BOT_TOKEN || '').slice(0, 10) + '…',
+        initDataLen: initData.length,
+      });
+      return { ok: false, error: 'bad_signature', message: 'Проверьте BOT_TOKEN в Worker (должен быть токен бота @serverinvestapp)' };
+    }
+
     const authDate = Number(params.get('auth_date'));
-    if (!authDate) return true;
-    return Date.now() / 1000 - authDate < 86400 * 7;
+    if (authDate && Date.now() / 1000 - authDate > 86400 * 7) {
+      console.warn('verifyInitData: auth_date too old');
+      return { ok: false, error: 'expired', message: 'Данные Telegram устарели. Перезапустите приложение.' };
+    }
+    return { ok: true };
   } catch (e) {
-    console.error('verifyInitData error:', e.message);
-    return false;
+    console.error('verifyInitData error:', e.stack || e.message);
+    return { ok: false, error: 'verify_error', message: 'Ошибка проверки: ' + e.message };
   }
 }
 
