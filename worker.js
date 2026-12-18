@@ -86,19 +86,20 @@ export default {
           return new Response('Forbidden', { status: 403 });
         }
         const update = await request.json();
+        // Stars: на pre_checkout_query у Telegram есть всего 10 секунд — отвечаем сразу, до любых обращений к KV
+        if (update.pre_checkout_query) {
+          const q = update.pre_checkout_query;
+          let okPay = q.currency === 'XTR';
+          try { okPay = okPay && !!JSON.parse(q.invoice_payload || '{}').u; } catch (e) { okPay = false; }
+          await tg(env, 'answerPreCheckoutQuery', okPay ? { pre_checkout_query_id: q.id, ok: true } : { pre_checkout_query_id: q.id, ok: false, error_message: 'Не удалось подтвердить платёж' });
+          return new Response('ok');
+        }
         if (update.update_id !== undefined) {
           const dk = `upd:${update.update_id}`;
           if (await env.WITHDRAWALS.get(dk)) return new Response('ok');
           await env.WITHDRAWALS.put(dk, '1', { expirationTtl: 3600 });
         }
         try {
-          if (update.pre_checkout_query) {
-            const q = update.pre_checkout_query;
-            let okPay = q.currency === 'XTR';
-            try { const p = JSON.parse(q.invoice_payload || '{}'); okPay = okPay && !!(p.u && await env.WITHDRAWALS.get(`user:${String(p.u).toLowerCase()}`)); } catch (e) { okPay = false; }
-            await tg(env, 'answerPreCheckoutQuery', okPay ? { pre_checkout_query_id: q.id, ok: true } : { pre_checkout_query_id: q.id, ok: false, error_message: 'Не удалось подтвердить платёж' });
-            return new Response('ok');
-          }
           if (update.message?.successful_payment) { await handleStarsPayment(env, update.message.successful_payment); return new Response('ok'); }
           await handleUpdate(env, update);
         } catch (e) { console.error('Bot error:', e.stack || e.message); }
@@ -504,6 +505,7 @@ export default {
         if (!Number.isFinite(amountRub) || amountRub < STARS_MIN_RUB) return json({ error: `Минимум ${STARS_MIN_RUB} ₽` }, 400);
         if (amountRub > 500000) return json({ error: 'Слишком большая сумма' }, 400);
         const stars = Math.ceil(amountRub / STARS_RATE);
+        try { await ensureStarsWebhook(env, url.origin); } catch (e) { console.error('ensureStarsWebhook:', e.message); }
         const res = await tg(env, 'createInvoiceLink', {
           title: 'Пополнение баланса',
           description: `Пополнение на ${(stars * STARS_RATE).toLocaleString('ru-RU')} ₽ (1 ⭐ = ${STARS_RATE} ₽)`,
@@ -1004,6 +1006,18 @@ export default {
 };
 
 // ── ПОПОЛНЕНИЕ TELEGRAM STARS ──
+// Без pre_checkout_query в allowed_updates оплата Stars бесконечно «крутится»: чиним вебхук сами, не дожидаясь /setup
+async function ensureStarsWebhook(env, origin) {
+  const flag = 'wh_stars_v1';
+  if (await env.WITHDRAWALS.get(flag)) return;
+  const info = await tg(env, 'getWebhookInfo', {});
+  const allowed = info?.result?.allowed_updates || [];
+  if (info?.result?.url !== `${origin}/webhook` || !allowed.includes('pre_checkout_query')) {
+    await tg(env, 'setWebhook', { url: `${origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query', 'pre_checkout_query'] });
+  }
+  await env.WITHDRAWALS.put(flag, '1', { expirationTtl: 60 * 60 * 6 });
+}
+
 async function handleStarsPayment(env, sp) {
   if (!sp || sp.currency !== 'XTR') return;
   const chargeKey = `stars_paid:${sp.telegram_payment_charge_id}`;
