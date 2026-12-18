@@ -22,6 +22,8 @@ const SERVER_CATALOG = {
 };
 
 const REFERRAL_BONUS = 50;
+const STARS_RATE = 1.5;        // 1 ⭐ = 1,50 ₽
+const STARS_MIN_RUB = 30;
 const USDT_RATE = 83;
 
 // ── P2P-переводы ──
@@ -89,7 +91,17 @@ export default {
           if (await env.WITHDRAWALS.get(dk)) return new Response('ok');
           await env.WITHDRAWALS.put(dk, '1', { expirationTtl: 3600 });
         }
-        try { await handleUpdate(env, update); } catch (e) { console.error('Bot error:', e.stack || e.message); }
+        try {
+          if (update.pre_checkout_query) {
+            const q = update.pre_checkout_query;
+            let okPay = q.currency === 'XTR';
+            try { const p = JSON.parse(q.invoice_payload || '{}'); okPay = okPay && !!(p.u && await env.WITHDRAWALS.get(`user:${String(p.u).toLowerCase()}`)); } catch (e) { okPay = false; }
+            await tg(env, 'answerPreCheckoutQuery', okPay ? { pre_checkout_query_id: q.id, ok: true } : { pre_checkout_query_id: q.id, ok: false, error_message: 'Не удалось подтвердить платёж' });
+            return new Response('ok');
+          }
+          if (update.message?.successful_payment) { await handleStarsPayment(env, update.message.successful_payment); return new Response('ok'); }
+          await handleUpdate(env, update);
+        } catch (e) { console.error('Bot error:', e.stack || e.message); }
         return new Response('ok');
       }
 
@@ -105,7 +117,7 @@ export default {
           CRYPTO_PAY: !!env.CRYPTO_PAY_TOKEN,
         };
         if (!env.BOT_TOKEN) return json({ ok: false, config });
-        const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query'] });
+        const set = await tg(env, 'setWebhook', { url: `${url.origin}/webhook`, secret_token: await webhookSecret(env), allowed_updates: ['message', 'callback_query', 'pre_checkout_query'] });
         const info = await tg(env, 'getWebhookInfo', {});
         const test = env.ADMIN_ID ? await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Бот подключён` }) : null;
         return json({ ok: set.ok, config, webhook: info.result, adminMessage: test && (test.ok || test.description) });
@@ -339,12 +351,12 @@ export default {
 
           fromUser.balance = fromNew;
           fromUser.transactions = fromUser.transactions || [];
-          fromUser.transactions.push({ title: `Перевод на ${toRaw}`, amount, positive: false, date: dateStr });
+          fromUser.transactions.push({ title: `Перевод на ${toRaw}`, amount, positive: false, ts: Date.now(), date: dateStr });
           if (fromUser.transactions.length > 200) fromUser.transactions = fromUser.transactions.slice(-200);
 
           toUser.balance = toNew;
           toUser.transactions = toUser.transactions || [];
-          toUser.transactions.push({ title: `Перевод от ${fromUser.walletAddress || fromUser.username}`, amount, positive: true, date: dateStr });
+          toUser.transactions.push({ title: `Перевод от ${fromUser.walletAddress || fromUser.username}`, amount, positive: true, ts: Date.now(), date: dateStr });
           if (toUser.transactions.length > 200) toUser.transactions = toUser.transactions.slice(-200);
 
           // Сначала получатель, потом отправитель (см. обоснование в предыдущем ответе)
@@ -356,7 +368,7 @@ export default {
             id: transferId,
             from: fromUser.username, fromAddr: fromUser.walletAddress,
             to: toUser.username, toAddr: toRaw,
-            amount, date: dateStr, createdAt: Date.now(),
+            amount, ts: Date.now(), date: dateStr, createdAt: Date.now(),
           }), { expirationTtl: TRANSFER_AUDIT_TTL_S });
 
           await env.WITHDRAWALS.put(idemKey, transferId, { expirationTtl: TRANSFER_IDEM_TTL_S });
@@ -481,6 +493,28 @@ export default {
         return json({ ok: true });
       }
 
+      if (path === '/api/payments/stars/create' && request.method === 'POST') {
+        const token = getToken(request);
+        if (!token) return json({ error: 'Unauthorized' }, 401);
+        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
+        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
+        const session = JSON.parse(sessionRaw);
+        const body = await request.json().catch(() => ({}));
+        const amountRub = Number(body.amount);
+        if (!Number.isFinite(amountRub) || amountRub < STARS_MIN_RUB) return json({ error: `Минимум ${STARS_MIN_RUB} ₽` }, 400);
+        if (amountRub > 500000) return json({ error: 'Слишком большая сумма' }, 400);
+        const stars = Math.ceil(amountRub / STARS_RATE);
+        const res = await tg(env, 'createInvoiceLink', {
+          title: 'Пополнение баланса',
+          description: `Пополнение на ${(stars * STARS_RATE).toLocaleString('ru-RU')} ₽ (1 ⭐ = ${STARS_RATE} ₽)`,
+          payload: JSON.stringify({ u: session.username, n: Math.random().toString(36).slice(2, 8) }),
+          provider_token: '', currency: 'XTR',
+          prices: [{ label: 'Пополнение', amount: stars }],
+        });
+        if (!res.ok) return json({ error: 'Не удалось создать счёт Stars' }, 500);
+        return json({ ok: true, payUrl: res.result, stars });
+      }
+
       if (path === '/api/payments/crypto/create' && request.method === 'POST') {
         const token = getToken(request);
         if (!token) return json({ error: 'Unauthorized' }, 401);
@@ -489,7 +523,7 @@ export default {
         const session = JSON.parse(sessionRaw);
         const body = await request.json().catch(() => ({}));
         const amountRub = Number(body.amount);
-        if (!amountRub || amountRub < 500) return json({ error: 'Минимум 500 ₽' }, 400);
+        if (!amountRub || amountRub < 300) return json({ error: 'Минимум 300 ₽' }, 400);
         const userRaw = await env.WITHDRAWALS.get(`user:${session.username.toLowerCase()}`);
         if (!userRaw) return json({ error: 'User not found' }, 404);
         const user = JSON.parse(userRaw);
@@ -969,6 +1003,19 @@ export default {
   }
 };
 
+// ── ПОПОЛНЕНИЕ TELEGRAM STARS ──
+async function handleStarsPayment(env, sp) {
+  if (!sp || sp.currency !== 'XTR') return;
+  const chargeKey = `stars_paid:${sp.telegram_payment_charge_id}`;
+  if (await env.WITHDRAWALS.get(chargeKey)) return;                       // повторная доставка
+  await env.WITHDRAWALS.put(chargeKey, '1', { expirationTtl: 60 * 60 * 24 * 365 });
+  let p; try { p = JSON.parse(sp.invoice_payload || '{}'); } catch (e) { return; }
+  if (!p.u) return;
+  const rubles = Math.round(Number(sp.total_amount) * STARS_RATE * 100) / 100;
+  const ok = await creditUser(env, p.u, rubles, 'Пополнение Telegram Stars');
+  if (ok) await invalidateUsersCache(env);
+}
+
 // ── УТИЛИТЫ ──
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
@@ -1091,7 +1138,7 @@ async function creditUser(env, username, amount, title, silent = false) {
   const prevBalance = Number(user.balance) || 0;
   user.balance = Math.round((prevBalance + Number(amount)) * 100) / 100;
   user.transactions = user.transactions || [];
-  user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, date: new Date().toLocaleString('ru-RU') });
+  user.transactions.push({ title, amount: Math.abs(Number(amount)), positive: Number(amount) > 0, ts: Date.now(), date: new Date().toLocaleString('ru-RU') });
   if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   if (!silent) await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
@@ -1175,7 +1222,7 @@ async function accrueDailyIncome(env) {
         await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 3 }); // сначала метка — дубль невозможен
         user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
         user.transactions = user.transactions || [];
-        user.transactions.push({ title: 'Доход от сервера', amount: dailyIncome, positive: true, date: dateStr });
+        user.transactions.push({ title: 'Доход от сервера', amount: dailyIncome, positive: true, ts: Date.now(), date: dateStr });
         if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
         await env.WITHDRAWALS.put(key.name, JSON.stringify(user));
         if (user.telegramChatId) {
@@ -1517,7 +1564,7 @@ async function processServerRequest(env, id, approve) {
     if ((Number(user.balance) || 0) < r.price) return { error: `Недостаточно средств: баланс ${user.balance || 0} ₽, цена ${r.price} ₽` };
     user.balance = Math.round((user.balance - r.price) * 100) / 100;
     user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: r.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
-    user.transactions = [...(user.transactions || []), { title: `Покупка сервера ${model.name}`, amount: r.price, positive: false, date: new Date().toLocaleString('ru-RU') }];
+    user.transactions = [...(user.transactions || []), { title: `Покупка сервера ${model.name}`, amount: r.price, positive: false, ts: Date.now(), date: new Date().toLocaleString('ru-RU') }];
     if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
     await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
     await invalidateUsersCache(env);
