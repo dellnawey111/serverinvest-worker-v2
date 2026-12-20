@@ -1,8 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.18: автовход (автосоздание аккаунта), один раз в 00:00 МСК, без дублей уведомлений, premium-emoji
-// v3.17: P2P-переводы по SQR-адресу, кошелёк-адрес у пользователя,
-//        идемпотентность, лок, уведомления, история
+// v3.19: верификация (заявка + телефон + доп. инфо), блокировка выводов/переводов до верификации,
+//        бейдж (приписка), смена имени после верификации, сообщение при одобрении с premium-эмодзи
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -22,14 +21,14 @@ const SERVER_CATALOG = {
 };
 
 const REFERRAL_BONUS = 50;
-const STARS_RATE = 1.5;        // 1 ⭐ = 1,50 ₽
+const STARS_RATE = 1.5;
 const STARS_MIN_RUB = 30;
 const USDT_RATE = 83;
 
 // ── P2P-переводы ──
 const WALLET_PREFIX = 'SQR';
-const WALLET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // без 0/O/1/I/l
-const WALLET_LEN = 8;                                       // SQR + 8 = 11
+const WALLET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const WALLET_LEN = 8;
 const WALLET_RE = /^SQR[A-HJ-NP-Z2-9]{8}$/;
 const TRANSFER_MIN = 10;
 const TRANSFER_MAX = 100000;
@@ -78,7 +77,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.17', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.19', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -86,7 +85,6 @@ export default {
           return new Response('Forbidden', { status: 403 });
         }
         const update = await request.json();
-        // Stars: на pre_checkout_query у Telegram есть всего 10 секунд — отвечаем сразу, до любых обращений к KV
         if (update.pre_checkout_query) {
           const q = update.pre_checkout_query;
           let okPay = q.currency === 'XTR';
@@ -189,7 +187,6 @@ export default {
           if (!tgUser || !tgUser.id) return json({ ok: false, error: 'no_chat_id' }, 401);
 
           const chatId = String(tgUser.id);
-          // ensureAccount сам находит привязку или создаёт аккаунт — «no_account» больше не возникает
           const acc = await ensureAccount(env, tgUser, chatId);
           const user = acc.user;
           const userKey = `user:${user.username.toLowerCase()}`;
@@ -227,6 +224,82 @@ export default {
         user.password = newPassword;
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         return json({ ok: true });
+      }
+
+      // ── СМЕНА ИМЕНИ (только после верификации) ──
+      if (path === '/api/user/change-name' && request.method === 'POST') {
+        const user = await getSessionUser(env, request);
+        if (!user) return json({ error: 'Unauthorized' }, 401);
+        if (!user.verified) return json({ error: 'Изменять имя можно только после верификации' }, 403);
+        const body = await request.json().catch(() => ({}));
+        const newName = String(body.displayName || '').trim().slice(0, 30);
+        if (newName.length < 2) return json({ error: 'Имя должно быть не короче 2 символов' }, 400);
+        const userKey = `user:${user.username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'User not found' }, 404);
+        const fresh = JSON.parse(raw);
+        fresh.displayName = newName;
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(fresh));
+        await invalidateUsersCache(env);
+        return json({ ok: true, displayName: newName });
+      }
+
+      // ── ВЕРИФИКАЦИЯ ──
+      if (path === '/api/user/verification/request' && request.method === 'POST') {
+        const user = await getSessionUser(env, request);
+        if (!user) return json({ error: 'Unauthorized' }, 401);
+        if (user.verified) return json({ error: 'Вы уже верифицированы' }, 400);
+
+        const body = await request.json().catch(() => ({}));
+        const phone = String(body.phone || '').trim().replace(/[^\d+]/g, '').slice(0, 20);
+        const extra = String(body.extra || '').trim().slice(0, 500);
+
+        if (!phone) return json({ error: 'Укажите номер телефона' }, 400);
+        if (phone.replace(/\D/g, '').length < 10) return json({ error: 'Некорректный номер телефона' }, 400);
+
+        const existingRaw = await env.WITHDRAWALS.get(`verify_request:${user.username.toLowerCase()}`);
+        if (existingRaw) {
+          const existing = JSON.parse(existingRaw);
+          if (existing.status === 'pending') return json({ error: 'Заявка уже отправлена и ожидает рассмотрения' }, 400);
+          if (existing.status === 'approved') return json({ error: 'Ваша заявка уже одобрена' }, 400);
+        }
+
+        const requestId = `vr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const payload = {
+          id: requestId,
+          username: user.username,
+          userId: user.id,
+          phone,
+          extra,
+          telegramUsername: user.telegramUsername || '',
+          telegramChatId: user.telegramChatId || '',
+          walletAddress: user.walletAddress || '',
+          status: 'pending',
+          createdAt: Date.now(),
+        };
+        await env.WITHDRAWALS.put(`verify_request:${user.username.toLowerCase()}`, JSON.stringify(payload), { expirationTtl: 60 * 60 * 24 * 30 });
+        await env.WITHDRAWALS.put(`verify_request_id:${requestId}`, user.username.toLowerCase(), { expirationTtl: 60 * 60 * 24 * 30 });
+
+        await notifyAdmin(
+          env,
+          `${pe('user')} <b>Новая заявка на верификацию</b>\n\n` +
+          `${pe('key')} Логин: <code>${esc(user.username)}</code>\n` +
+          `${pe('sum')} ID: <code>${user.id}</code>\n` +
+          `📱 Телефон: <code>${esc(phone)}</code>\n` +
+          `${pe('globe')} TG: ${tgName(user.telegramUsername)}\n` +
+          `💳 Кошелёк: <code>${esc(user.walletAddress || '—')}</code>` +
+          (extra ? `\n📝 Доп. инфо: ${esc(extra)}` : ''),
+          [[{ text: '✅ Одобрить', callback_data: `vr_ok:${requestId}` }, { text: '❌ Отклонить', callback_data: `vr_no:${requestId}` }]]
+        );
+        return json({ ok: true, requestId });
+      }
+
+      if (path === '/api/user/verification/status' && request.method === 'GET') {
+        const user = await getSessionUser(env, request);
+        if (!user) return json({ error: 'Unauthorized' }, 401);
+        const raw = await env.WITHDRAWALS.get(`verify_request:${user.username.toLowerCase()}`);
+        const request = raw ? JSON.parse(raw) : null;
+        return json({ ok: true, verified: !!user.verified, request });
       }
 
       // ── РЕФЕРАЛЫ ──
@@ -297,9 +370,9 @@ export default {
       if (path === '/api/transfer' && request.method === 'POST') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
+        if (!user.verified) return json({ error: 'Для переводов нужна верификация. Напишите в поддержку.' }, 403);
 
         const body = await request.json().catch(() => ({}));
-        // В HTML поле называется address; поддерживаем и to — на будущее
         const toRaw = String(body.address || body.to || '').trim().toUpperCase().replace(/\s+/g, '');
         const amount = Number(body.amount);
         const idempotencyKey = String(body.idempotencyKey || '').slice(0, 80);
@@ -310,7 +383,6 @@ export default {
         if (amount < TRANSFER_MIN) return json({ error: `Минимум ${TRANSFER_MIN} ₽` }, 400);
         if (amount > TRANSFER_MAX) return json({ error: `Максимум ${TRANSFER_MAX.toLocaleString('ru-RU')} ₽ за операцию` }, 400);
 
-        // Получатель по индексу wallet:<ADDR>
         const toLogin = await env.WITHDRAWALS.get(`wallet:${toRaw}`);
         if (!toLogin) return json({ error: 'Кошелёк не найден' }, 404);
         if (toLogin.toLowerCase() === user.username.toLowerCase()) {
@@ -320,13 +392,11 @@ export default {
         const toRawUser = await env.WITHDRAWALS.get(toKey);
         if (!toRawUser) return json({ error: 'Получатель не найден' }, 404);
 
-        // Идемпотентность
         const opId = idempotencyKey || `tr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const idemKey = `transfer_idem:${user.username.toLowerCase()}:${opId}`;
         const prevOp = await env.WITHDRAWALS.get(idemKey);
         if (prevOp) return json({ error: 'Операция уже выполнена', transferId: prevOp }, 409);
 
-        // Лок по отправителю
         const lockKey = `transfer_lock:${user.username.toLowerCase()}`;
         const lockVal = await env.WITHDRAWALS.get(lockKey);
         if (lockVal && Date.now() - Number(lockVal) < TRANSFER_LOCK_TTL_MS) {
@@ -347,7 +417,6 @@ export default {
           const fromNew = Math.round((fromBalance - amount) * 100) / 100;
           const toNew = Math.round(((Number(toUser.balance) || 0) + amount) * 100) / 100;
 
-          // Убедимся, что у отправителя есть адрес (для истории/уведомлений)
           await ensureWalletAddress(env, fromUser, fromKey);
 
           fromUser.balance = fromNew;
@@ -360,7 +429,6 @@ export default {
           toUser.transactions.push({ title: `Перевод от ${fromUser.walletAddress || fromUser.username}`, amount, positive: true, ts: Date.now(), date: dateStr });
           if (toUser.transactions.length > 200) toUser.transactions = toUser.transactions.slice(-200);
 
-          // Сначала получатель, потом отправитель (см. обоснование в предыдущем ответе)
           await env.WITHDRAWALS.put(toKey, JSON.stringify(toUser));
           await env.WITHDRAWALS.put(fromKey, JSON.stringify(fromUser));
 
@@ -387,7 +455,6 @@ export default {
         }
       }
 
-      // История переводов пользователя (для будущего экрана/фильтра)
       if (path === '/api/transfer/history' && request.method === 'GET') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
@@ -409,6 +476,7 @@ export default {
       if (path === '/api/withdraw' && request.method === 'POST') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
+        if (!user.verified) return json({ error: 'Для вывода нужна верификация. Напишите в поддержку.' }, 403);
         const body = await request.json();
         const { date } = body;
         const wallet = String(body.wallet || '').trim().slice(0, 120);
@@ -670,8 +738,44 @@ export default {
         return json({ ok: true, autoBump: !!user.autoBump, bumpInterval: user.bumpInterval || 15, bumpReward: !!user.bumpReward });
       }
 
+      if (path === '/api/admin/user/verify' && request.method === 'POST') {
+        const { username, verified } = await request.json().catch(() => ({}));
+        if (!username) return json({ error: 'username required' }, 400);
+        const userKey = `user:${String(username).toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(raw);
+        user.verified = !!verified;
+        user.verifiedAt = verified ? Date.now() : null;
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
+        if (user.telegramChatId) {
+          await sendSafe(env, 'sendMessage', {
+            chat_id: user.telegramChatId,
+            parse_mode: 'HTML',
+            text: verified
+              ? `${pe('ok')}<b>Вы верифицированный пользователь.</b>\n\n${emoji('5361993818373655559', '🔁')}<b>Теперь вам доступны переводы - вывод ваших средств.</b>\n\n${emoji('5467615907519929866', '✈️')}<b>Так же вам доступна смена вашего имени пользователю.</b>`
+              : `${pe('info')} <b>Верификация снята.</b> Для возобновления доступа напишите в поддержку.`,
+          });
+        }
+        return json({ ok: true, verified: user.verified });
+      }
+
+      if (path === '/api/admin/user/badge' && request.method === 'POST') {
+        const { username, badge } = await request.json().catch(() => ({}));
+        if (!username) return json({ error: 'username required' }, 400);
+        const userKey = `user:${String(username).toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(userKey);
+        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(raw);
+        user.badge = String(badge || '').trim().slice(0, 30);
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
+        return json({ ok: true, badge: user.badge });
+      }
+
       if (path === '/api/admin/user' && request.method === 'POST') {
-        const { username, password, balance, id, displayName, refs, points, topPlace } = await request.json();
+        const { username, password, balance, id, displayName, refs, points, topPlace, verified, badge } = await request.json();
         const userKey = `user:${username.toLowerCase()}`;
         const existing = await env.WITHDRAWALS.get(userKey);
         if (existing) {
@@ -679,10 +783,12 @@ export default {
           const before = Number(user.balance) || 0;
           if (password) user.password = password;
           if (balance !== undefined) user.balance = Number(balance);
-          if (displayName !== undefined) user.displayName = String(displayName).slice(0, 60);
+          if (displayName !== undefined) user.displayName = String(displayName).slice(0, 30);
           if (points !== undefined) user.contestPoints = Number(points) || 0;
           if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
           if (refs !== undefined) user.referralCount = Math.max(0, Number(refs) || 0);
+          if (verified !== undefined) { user.verified = !!verified; user.verifiedAt = verified ? Date.now() : null; }
+          if (badge !== undefined) user.badge = String(badge || '').trim().slice(0, 30);
           if (!user.refCode) {
             let code = generateRefCode(user.username); let tries = 0;
             while (await env.WITHDRAWALS.get(`refcode:${code}`) && tries < 10) { code = generateRefCode(user.username); tries++; }
@@ -703,11 +809,14 @@ export default {
             id: id || Date.now(), username, password,
             balance: Number(balance) || 0, transactions: [], servers: [],
             createdAt: Date.now(),
-            displayName: displayName ? String(displayName).slice(0, 60) : '',
+            displayName: displayName ? String(displayName).slice(0, 30) : '',
             contestPoints: Number(points) || 0,
             topPlace: Number(topPlace) || 0,
             referralCount: Math.max(0, Number(refs) || 0),
             refCode,
+            verified: !!verified,
+            verifiedAt: verified ? Date.now() : null,
+            badge: String(badge || '').trim().slice(0, 30),
           };
           await ensureWalletAddress(env, newUser, userKey);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
@@ -729,6 +838,7 @@ export default {
             if (user.telegramChatId) await env.WITHDRAWALS.delete(`tg_user:${user.telegramChatId}`);
             if (user.walletAddress) await env.WITHDRAWALS.delete(`wallet:${user.walletAddress}`);
             if (user.telegramUsername) await env.WITHDRAWALS.delete(`tg_username:${user.telegramUsername.toLowerCase()}`);
+            await env.WITHDRAWALS.delete(`verify_request:${user.username.toLowerCase()}`);
           } catch (e) {}
         }
         await env.WITHDRAWALS.delete(userKey);
@@ -746,6 +856,86 @@ export default {
         user.topPlace = Math.max(0, Number(place) || 0);
         await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         await invalidateUsersCache(env);
+        return json({ ok: true });
+      }
+
+      if (path === '/api/admin/verification-requests' && request.method === 'GET') {
+        const list = await env.WITHDRAWALS.list({ prefix: 'verify_request:' });
+        const items = [];
+        for (const k of list.keys) {
+          const raw = await env.WITHDRAWALS.get(k.name);
+          if (raw) { try { items.push(JSON.parse(raw)); } catch (e) {} }
+        }
+        items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        return json({ ok: true, items });
+      }
+
+      if (path === '/api/admin/verification-requests/process' && request.method === 'POST') {
+        const { id, action } = await request.json().catch(() => ({}));
+        if (!id || !['approve', 'reject'].includes(action)) return json({ error: 'Invalid params' }, 400);
+        const username = await env.WITHDRAWALS.get(`verify_request_id:${id}`);
+        if (!username) return json({ error: 'Заявка не найдена' }, 404);
+        const key = `verify_request:${username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(key);
+        if (!raw) return json({ error: 'Заявка не найдена' }, 404);
+        const req = JSON.parse(raw);
+        if (req.status !== 'pending') return json({ error: 'Заявка уже обработана' }, 400);
+
+        req.status = action === 'approve' ? 'approved' : 'rejected';
+        req.processedAt = Date.now();
+        await env.WITHDRAWALS.put(key, JSON.stringify(req), { expirationTtl: 60 * 60 * 24 * 30 });
+
+        const userKey = `user:${username.toLowerCase()}`;
+        const userRaw = await env.WITHDRAWALS.get(userKey);
+        if (userRaw) {
+          const user = JSON.parse(userRaw);
+          user.verified = action === 'approve';
+          user.verifiedAt = action === 'approve' ? Date.now() : null;
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await invalidateUsersCache(env);
+
+          if (user.telegramChatId) {
+            if (action === 'approve') {
+              await sendSafe(env, 'sendMessage', {
+                chat_id: user.telegramChatId,
+                parse_mode: 'HTML',
+                text: `${pe('ok')}<b>Вы верифицированный пользователь.</b>\n\n${emoji('5361993818373655559', '🔁')}<b>Теперь вам доступны переводы - вывод ваших средств.</b>\n\n${emoji('5467615907519929866', '✈️')}<b>Так же вам доступна смена вашего имени пользователю.</b>`,
+              });
+            } else {
+              await sendSafe(env, 'sendMessage', {
+                chat_id: user.telegramChatId,
+                parse_mode: 'HTML',
+                text: `${pe('no')} <b>Заявка на верификацию отклонена.</b>\nНапишите в поддержку для уточнения деталей.`,
+              });
+            }
+          }
+        }
+        return json({ ok: true, status: req.status });
+      }
+
+      if (path === '/api/admin/verification-requests/ask' && request.method === 'POST') {
+        const { id, text } = await request.json().catch(() => ({}));
+        if (!id || !text || !text.trim()) return json({ error: 'id и text обязательны' }, 400);
+        const username = await env.WITHDRAWALS.get(`verify_request_id:${id}`);
+        if (!username) return json({ error: 'Заявка не найдена' }, 404);
+        const userKey = `user:${username.toLowerCase()}`;
+        const userRaw = await env.WITHDRAWALS.get(userKey);
+        if (!userRaw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(userRaw);
+        if (!user.telegramChatId) return json({ error: 'У пользователя нет Telegram' }, 400);
+        await sendSafe(env, 'sendMessage', {
+          chat_id: user.telegramChatId,
+          parse_mode: 'HTML',
+          text: `${pe('info')} <b>Дополнительная проверка верификации</b>\n\n${esc(text.trim())}\n\n<i>Ответьте на это сообщение или напишите в поддержку.</i>`,
+        });
+        const key = `verify_request:${username.toLowerCase()}`;
+        const raw = await env.WITHDRAWALS.get(key);
+        if (raw) {
+          const req = JSON.parse(raw);
+          req.askedAt = Date.now();
+          req.askedText = text.trim().slice(0, 500);
+          await env.WITHDRAWALS.put(key, JSON.stringify(req), { expirationTtl: 60 * 60 * 24 * 30 });
+        }
         return json({ ok: true });
       }
 
@@ -785,7 +975,6 @@ export default {
         return json({ ok: true, total: users.length, fixedRefCodeField: fixed, createdRefcodeKeys: created });
       }
 
-      // Миграция: раздать SQR-адреса всем существующим пользователям
       if (path === '/api/admin/migrate-wallets' && request.method === 'POST') {
         const users = await listByPrefix(env, 'user:');
         let created = 0, fixed = 0;
@@ -798,6 +987,23 @@ export default {
         }
         await invalidateUsersCache(env);
         return json({ ok: true, total: users.length, walletsCreated: created });
+      }
+
+      if (path === '/api/admin/migrate-verified' && request.method === 'POST') {
+        const users = await listByPrefix(env, 'user:');
+        let updated = 0;
+        for (const u of users) {
+          if (!u.username) continue;
+          if (u.verified === undefined) {
+            const userKey = `user:${u.username.toLowerCase()}`;
+            u.verified = !!u.telegramChatId;
+            u.verifiedAt = u.verified ? Date.now() : null;
+            await env.WITHDRAWALS.put(userKey, JSON.stringify(u));
+            updated++;
+          }
+        }
+        await invalidateUsersCache(env);
+        return json({ ok: true, total: users.length, updated });
       }
 
       if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
@@ -921,9 +1127,14 @@ export default {
       }
 
       if (path === '/api/admin/balance' && request.method === 'POST') {
-        const { username, amount, comment } = await request.json();
-        if (!username || !Number.isFinite(Number(amount))) return json({ error: 'Неверные данные' }, 400);
-        const ok = await creditUser(env, username, Number(amount), comment || 'Корректировка');
+        const body = await request.json().catch(() => ({}));
+        const username = String(body.username || '').trim();
+        const amount = Number(body.amount);
+        const comment = String(body.comment || '').trim().slice(0, 80);
+        if (!username || !Number.isFinite(amount) || amount === 0) {
+          return json({ error: 'Неверные данные: нужен username и ненулевая сумма' }, 400);
+        }
+        const ok = await creditUser(env, username, amount, comment || 'Корректировка');
         if (ok) await invalidateUsersCache(env);
         return ok ? json({ ok: true }) : json({ error: 'Пользователь не найден' }, 404);
       }
@@ -999,14 +1210,12 @@ export default {
     const now = new Date();
     const minutes = now.getUTCMinutes();
     const hours = now.getUTCHours();
-    // 00:00 МСК = 21:00 UTC. Окно 5 минут на случай задержки cron; повтор исключён флагом done
     if (hours === 21 && minutes < 5) ctx.waitUntil(accrueDailyIncome(env));
     ctx.waitUntil(processQueue(env));
   }
 };
 
 // ── ПОПОЛНЕНИЕ TELEGRAM STARS ──
-// Без pre_checkout_query в allowed_updates оплата Stars бесконечно «крутится»: чиним вебхук сами, не дожидаясь /setup
 async function ensureStarsWebhook(env, origin) {
   const flag = 'wh_stars_v1';
   if (await env.WITHDRAWALS.get(flag)) return;
@@ -1021,7 +1230,7 @@ async function ensureStarsWebhook(env, origin) {
 async function handleStarsPayment(env, sp) {
   if (!sp || sp.currency !== 'XTR') return;
   const chargeKey = `stars_paid:${sp.telegram_payment_charge_id}`;
-  if (await env.WITHDRAWALS.get(chargeKey)) return;                       // повторная доставка
+  if (await env.WITHDRAWALS.get(chargeKey)) return;
   await env.WITHDRAWALS.put(chargeKey, '1', { expirationTtl: 60 * 60 * 24 * 365 });
   let p; try { p = JSON.parse(sp.invoice_payload || '{}'); } catch (e) { return; }
   if (!p.u) return;
@@ -1208,7 +1417,7 @@ async function hmacHex(secret, data) {
 
 // ── ЕЖЕДНЕВНОЕ НАЧИСЛЕНИЕ ──
 async function accrueDailyIncome(env) {
-  const msk = new Date(Date.now() + 3 * 3600 * 1000);          // дата по Москве
+  const msk = new Date(Date.now() + 3 * 3600 * 1000);
   const dayStr = msk.toISOString().slice(0, 10);
   const dateStr = dayStr.split('-').reverse().join('.');
   const lockKey = `daily_income_lock:${dayStr}`;
@@ -1233,7 +1442,7 @@ async function accrueDailyIncome(env) {
         if (dailyIncome <= 0) continue;
         const userDayKey = `daily_income_user:${user.username.toLowerCase()}:${dayStr}`;
         if (await env.WITHDRAWALS.get(userDayKey)) continue;
-        await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 3 }); // сначала метка — дубль невозможен
+        await env.WITHDRAWALS.put(userDayKey, '1', { expirationTtl: 60 * 60 * 24 * 3 });
         user.balance = Math.round(((Number(user.balance) || 0) + dailyIncome) * 100) / 100;
         user.transactions = user.transactions || [];
         user.transactions.push({ title: 'Доход от сервера', amount: dailyIncome, positive: true, ts: Date.now(), date: dateStr });
@@ -1269,7 +1478,7 @@ async function tg(env, method, params) {
   return data;
 }
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const emoji = (id, ch) => id ? `<tg-emoji emoji-id="${id}">${ch}</tg-emoji>` : ch;  // пустой id → обычный эмодзи
+const emoji = (id, ch) => id ? `<tg-emoji emoji-id="${id}">${ch}</tg-emoji>` : ch;
 async function sendSafe(env, method, params) {
   let res = await tg(env, method, params);
   if (res.ok) return res;
@@ -1316,6 +1525,7 @@ async function ensureAccount(env, from, chatId) {
     id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
     telegramChatId: chatId, telegramUsername: from.username || '', telegramFirstName: from.first_name || '',
     createdAt: Date.now(), refCode, contestPoints: 0, topPlace: 0, referralCount: 0,
+    verified: false, verifiedAt: null, badge: '', displayName: '',
   };
   await ensureWalletAddress(env, user, `user:${login.toLowerCase()}`);
   await env.WITHDRAWALS.put(`user:${login.toLowerCase()}`, JSON.stringify(user));
@@ -1473,6 +1683,38 @@ async function handleUpdate(env, update) {
       await tg(env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
       return say(action === 'sr_ok' ? `${pe('ok')} Заявка одобрена` : `${pe('no')} Заявка отклонена`);
     }
+    if (cb.data.startsWith('vr_')) {
+      const [action, id] = cb.data.split(':');
+      const approve = action === 'vr_ok';
+      const username = await env.WITHDRAWALS.get(`verify_request_id:${id}`);
+      if (!username) return say(esc('Заявка не найдена'));
+      const key = `verify_request:${username.toLowerCase()}`;
+      const raw = await env.WITHDRAWALS.get(key);
+      if (!raw) return say(esc('Заявка не найдена'));
+      const req = JSON.parse(raw);
+      if (req.status !== 'pending') return say(esc('Заявка уже обработана'));
+      req.status = approve ? 'approved' : 'rejected';
+      req.processedAt = Date.now();
+      await env.WITHDRAWALS.put(key, JSON.stringify(req), { expirationTtl: 60 * 60 * 24 * 30 });
+      const userKey = `user:${username.toLowerCase()}`;
+      const userRaw = await env.WITHDRAWALS.get(userKey);
+      if (userRaw) {
+        const user = JSON.parse(userRaw);
+        user.verified = approve;
+        user.verifiedAt = approve ? Date.now() : null;
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        await invalidateUsersCache(env);
+        if (user.telegramChatId) {
+          if (approve) {
+            await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text: `${pe('ok')}<b>Вы верифицированный пользователь.</b>\n\n${emoji('5361993818373655559', '🔁')}<b>Теперь вам доступны переводы - вывод ваших средств.</b>\n\n${emoji('5467615907519929866', '✈️')}<b>Так же вам доступна смена вашего имени пользователю.</b>` });
+          } else {
+            await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text: `${pe('no')} <b>Заявка на верификацию отклонена.</b>\nНапишите в поддержку для уточнения деталей.` });
+          }
+        }
+      }
+      await tg(env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+      return say(approve ? `${pe('ok')} Верификация одобрена` : `${pe('no')} Верификация отклонена`);
+    }
     if (cb.data === 'bc_new') {
       await env.WITHDRAWALS.put('bc_state', JSON.stringify({ step: 'content' }), { expirationTtl: 3600 });
       return say('Пришлите пост одним сообщением: текст, фото, видео или GIF с подписью.\nФорматирование делайте средствами Telegram.', [cancelRow]);
@@ -1552,7 +1794,6 @@ const PE = {
   users: ['5879770735999717115', '👥'], trophy: ['5197288647275071607', '🏆'],
   income: ['5987880246865565644', '📈'], gift: ['5985472565508838112', '🎁'], rocket: ['5201691993775818138', '🚀'],
   link: ['5879585266426973039', '🔗'], card: ['5944970130554359187', '💳'], lock: ['5879895758202735862', '🔒'],
-  // Нет известного id — вставьте id premium-эмодзи из @idstickerbot, пока будет обычный эмодзи:
   no: ['', '❌'], out: ['', '📤'], deny: ['', '⛔'], info: ['', 'ℹ️'],
 };
 const pe = k => emoji(...PE[k]);
