@@ -683,7 +683,16 @@ export default {
           ranked = await buildLeaderboard(env);
           await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
         }
-        const top = ranked.slice(0, 10);
+        // приписка и верификация берутся свежими, а не из 30-минутного кеша
+        const top = await Promise.all(ranked.slice(0, 10).map(async e => {
+          if (!e.isReal || !e.username) return e;
+          try {
+            const raw = await env.WITHDRAWALS.get(`user:${String(e.username).toLowerCase()}`);
+            if (!raw) return e;
+            const u = JSON.parse(raw);
+            return { ...e, badge: String(u.badge || ''), verified: !!u.verified };
+          } catch (err) { return e; }
+        }));
         let me = null;
         const token = getToken(request);
         if (token) {
@@ -1345,10 +1354,10 @@ async function buildLeaderboard(env) {
   const entries = [];
   for (const u of realUsers) {
     if (!u || !u.username) continue;
-    entries.push({ id: u.id || u.username, name: userDisplayName(u), points: Number(u.contestPoints) || 0, refs: Number(u.referralCount) || 0, topPlace: Number(u.topPlace) || 0, isReal: true, username: u.username });
+    entries.push({ id: u.id || u.username, name: userDisplayName(u), points: Number(u.contestPoints) || 0, refs: Number(u.referralCount) || 0, topPlace: Number(u.topPlace) || 0, isReal: true, username: u.username, badge: String(u.badge || ''), verified: !!u.verified });
   }
   for (const f of fake) {
-    entries.push({ id: f.id, name: f.name, points: Number(f.points) || 0, refs: Number(f.refs) || 0, topPlace: Number(f.topPlace) || 0, createdAt: Number(f.createdAt) || 0, isReal: false, username: f.name });
+    entries.push({ id: f.id, name: f.name, points: Number(f.points) || 0, refs: Number(f.refs) || 0, topPlace: Number(f.topPlace) || 0, createdAt: Number(f.createdAt) || 0, isReal: false, username: f.name, badge: String(f.badge || ''), verified: !!f.verified });
   }
   return assignPlaces(entries);
 }
