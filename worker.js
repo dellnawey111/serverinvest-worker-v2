@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.20: биржа (боты, скрытые имена, комиссия 8%, создание объявлений,
-//        заморозка средств, Crypto Pay, боты-покупатели/продавцы)
+// v3.21: заморозка вывода, быстрая рассылка, лимит ботов 10/день,
+//        статистика биржи и комиссии, создание пользователя в админке
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -24,6 +24,7 @@ const REFERRAL_BONUS = 50;
 const STARS_RATE = 1.5;
 const STARS_MIN_RUB = 30;
 const USDT_RATE = 83;
+const MIN_WITHDRAW_RUB = 5 * USDT_RATE;
 
 // ── P2P-переводы ──
 const WALLET_PREFIX = 'SQR';
@@ -63,16 +64,25 @@ const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
 const CACHE_LEADERBOARD_TTL = 30 * 60 * 1000;
 
 // ── БИРЖА ──
-const MARKET_PAY_MS = 10 * 60 * 1000;       // срок оплаты по умолчанию
+const MARKET_PAY_MS = 10 * 60 * 1000;
 const MARKET_PAY_OPTIONS_MS = [10 * 60 * 1000, 30 * 60 * 1000];
-const MARKET_FEE = 0.08;                    // комиссия 8%
+const MARKET_FEE = 0.08;
 const MARKET_MIN_PRICE = 100;
 const MARKET_MAX_PRICE = 5000000;
 const MARKET_MAX_ACTIVE = 10;
 
+// Боты: лимит 10 серверов в день (покупка у пользователей и у ботов)
+const BOT_DAILY_LIMIT = 10;
+const BOT_DAILY_KEY = 'market_bot_daily';
+const BOT_MAX_ACTIVE_LOTS = 8;
+
 const BOT_ALIAS_WORDS = ['Lunar','Nova','Mist','Orbit','Pixel','Rune','Kite','Vortex','Echo','Frost','Aster','Lynx','Dune','Iris','Nimbus','Sable','Terra','Vega','Wisp','Zephyr','Kairo','Maze','Onyx','Pulse','Quartz'];
 const BOT_ALIAS_NAMES = ['Lisohd','Isnbs','Korvi','Tarn','Yuno','Bexa','Miro','Quill','Fenn','Sova','Rook','Juno','Vale','Dax','Lumi','Neko','Taro','Vex','Rift','Sora'];
-const BOT_MODELS_MAX_PRICE = 28000;         // боты продают до Ultra
+const BOT_MODELS_MAX_PRICE = 28000;
+
+// ── СТАТИСТИКА БИРЖИ ──
+const MARKET_STATS_KEY = 'market_stats';
+const MARKET_STATS_DAILY_PREFIX = 'market_stats:day:';
 
 const r2 = n => Math.round(Number(n) * 100) / 100;
 
@@ -91,7 +101,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.20', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.21', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -184,7 +194,6 @@ export default {
         }
       }
 
-      // ── АВТОВХОД ЧЕРЕЗ TELEGRAM ──
       if (path === '/api/telegram/webapp-auth' && request.method === 'POST') {
         try {
           const body = await request.json().catch(() => ({}));
@@ -485,25 +494,86 @@ export default {
         return json({ ok: true, items: items.slice(0, 100) });
       }
 
-      // ── ВЫВОД ──
+      // ── ВЫВОД (с заморозкой средств) ──
       if (path === '/api/withdraw' && request.method === 'POST') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
         if (!user.verified) return json({ error: 'Для вывода нужна верификация. Напишите в поддержку.' }, 403);
-        const body = await request.json();
-        const { date } = body;
-        const wallet = String(body.wallet || '').trim().slice(0, 120);
-        const network = String(body.network || 'USDT').slice(0, 10);
-        const tgUsername = user.telegramUsername || String(body.username || '').slice(0, 40);
-        if (!wallet) return json({ error: 'Укажите кошелёк' }, 400);
+
+        const body = await request.json().catch(() => ({}));
         const amount = Number(body.amount);
-        const { username, id: userId } = user;
+        const network = String(body.network || 'USDT').slice(0, 10);
+        const wallet = String(body.wallet || '').trim().slice(0, 120);
+        const date = body.date || new Date().toLocaleString('ru-RU');
+        const tgUsername = user.telegramUsername || String(body.username || '').slice(0, 40);
+
         if (!(amount > 0)) return json({ error: 'Неверная сумма' }, 400);
-        if (amount > (Number(user.balance) || 0)) return json({ error: 'Недостаточно средств' }, 400);
-        const withdrawalId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({ id: withdrawalId, username, userId, amount: Number(amount), wallet, network, tgUsername, date, status: 'pending', createdAt: Date.now() }), { expirationTtl: 60 * 60 * 24 * 30 });
-        await notifyAdmin(env, `${pe('money')} <b>Заявка на вывод</b>\n\n${pe('user')} ${tgName(tgUsername)} (<code>${esc(username)}</code>)\n${pe('sum')} Сумма: <b>${amount} ₽</b>\n${pe('globe')} Сеть: ${esc(network)}\n${pe('key')} Кошелёк: <code>${esc(wallet)}</code>`);
-        return json({ ok: true, withdrawalId });
+        if (amount < MIN_WITHDRAW_RUB) return json({ error: `Минимальная сумма вывода — ${MIN_WITHDRAW_RUB} ₽` }, 400);
+        if (!wallet) return json({ error: 'Укажите кошелёк' }, 400);
+        if (network === 'USDT' && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet))
+          return json({ error: 'Некорректный USDT TRC-20 кошелёк' }, 400);
+        if (network === 'GRAM' && !/^(UQ|EQ)[A-Za-z0-9_-]{46}$/.test(wallet))
+          return json({ error: 'Некорректный GRAM (TON) кошелёк' }, 400);
+
+        const userKey = `user:${user.username.toLowerCase()}`;
+        const lockKey = `withdraw_lock:${user.username.toLowerCase()}`;
+        const lockVal = await env.WITHDRAWALS.get(lockKey);
+        if (lockVal && Date.now() - Number(lockVal) < 10000) {
+          return json({ error: 'Подождите, предыдущая заявка ещё обрабатывается' }, 429);
+        }
+        await env.WITHDRAWALS.put(lockKey, String(Date.now()), { expirationTtl: 30 });
+
+        try {
+          const freshRaw = await env.WITHDRAWALS.get(userKey);
+          if (!freshRaw) { await env.WITHDRAWALS.delete(lockKey); return json({ error: 'Пользователь не найден' }, 404); }
+          const fresh = JSON.parse(freshRaw);
+          const balance = Number(fresh.balance) || 0;
+          if (amount > balance) { await env.WITHDRAWALS.delete(lockKey); return json({ error: 'Недостаточно средств' }, 400); }
+
+          const withdrawalId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          const newBalance = Math.round((balance - amount) * 100) / 100;
+
+          fresh.balance = newBalance;
+          fresh.transactions = fresh.transactions || [];
+          fresh.transactions.push({
+            title: `Заявка на вывод (${network}) — заморожено`,
+            amount,
+            positive: false,
+            ts: Date.now(),
+            date,
+          });
+          if (fresh.transactions.length > 200) fresh.transactions = fresh.transactions.slice(-200);
+
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(fresh));
+          await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify({
+            id: withdrawalId,
+            username: fresh.username,
+            userId: fresh.id,
+            amount: Number(amount),
+            wallet, network, tgUsername, date,
+            status: 'pending',
+            frozen: true,
+            createdAt: Date.now(),
+          }), { expirationTtl: 60 * 60 * 24 * 30 });
+
+          await env.WITHDRAWALS.delete(lockKey);
+          await invalidateUsersCache(env);
+
+          await notifyAdmin(env,
+            `${pe('money')} <b>Заявка на вывод</b>\n\n` +
+            `${pe('user')} ${tgName(tgUsername)} (<code>${esc(fresh.username)}</code>)\n` +
+            `${pe('sum')} Сумма: <b>${amount} ₽</b>\n` +
+            `${pe('globe')} Сеть: ${esc(network)}\n` +
+            `${pe('key')} Кошелёк: <code>${esc(wallet)}</code>`,
+            [[{ text: '✅ Одобрить', callback_data: `wd_ok:${withdrawalId}` }, { text: '❌ Отклонить', callback_data: `wd_no:${withdrawalId}` }]]
+          );
+
+          return json({ ok: true, withdrawalId, balance: newBalance });
+        } catch (e) {
+          await env.WITHDRAWALS.delete(lockKey);
+          console.error('withdraw error:', e.stack || e.message);
+          return json({ error: 'Ошибка вывода: ' + e.message }, 500);
+        }
       }
 
       if (path === '/api/withdraw/list' && request.method === 'GET') {
@@ -902,14 +972,25 @@ export default {
         return json({ ok: true, badge: user.badge });
       }
 
+      // Создание / обновление пользователя из админки (с валидацией для create)
       if (path === '/api/admin/user' && request.method === 'POST') {
-        const { username, password, balance, id, displayName, refs, points, topPlace, verified, badge } = await request.json();
-        const userKey = `user:${username.toLowerCase()}`;
+        const body = await request.json().catch(() => ({}));
+        const { username, password, balance, id, displayName, refs, points, topPlace, verified, badge, create } = body;
+        if (!username) return json({ error: 'Введите логин' }, 400);
+        const login = String(username).trim().toLowerCase();
+        if (!/^[a-z0-9_]{3,32}$/.test(login)) return json({ error: 'Логин: 3–32 символа, a-z, 0-9, _' }, 400);
+        const userKey = `user:${login}`;
         const existing = await env.WITHDRAWALS.get(userKey);
+
+        if (existing && create) return json({ error: 'Пользователь с таким логином уже существует' }, 409);
+        if (!existing && !create && !id && !balance) {
+          // обычное обновление несуществующего — создаём как раньше (legacy)
+        }
+
         if (existing) {
           const user = JSON.parse(existing);
           const before = Number(user.balance) || 0;
-          if (password) user.password = password;
+          if (password) user.password = String(password);
           if (balance !== undefined) user.balance = Number(balance);
           if (displayName !== undefined) user.displayName = String(displayName).slice(0, 30);
           if (points !== undefined) user.contestPoints = Number(points) || 0;
@@ -931,10 +1012,11 @@ export default {
           if (delta) await notifyBalance(env, user, delta, delta > 0 ? 'Пополнение' : 'Списание');
           return json({ ok: true, user: sanitizeUser(user) });
         } else {
-          let refCode = generateRefCode(username); let tries = 0;
-          while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) { refCode = generateRefCode(username); tries++; }
+          if (!password || String(password).length < 6) return json({ error: 'Пароль минимум 6 символов' }, 400);
+          let refCode = generateRefCode(login); let tries = 0;
+          while (await env.WITHDRAWALS.get(`refcode:${refCode}`) && tries < 10) { refCode = generateRefCode(login); tries++; }
           const newUser = {
-            id: id || Date.now(), username, password,
+            id: id || Date.now(), username: login, password: String(password),
             balance: Number(balance) || 0, transactions: [], servers: [],
             createdAt: Date.now(),
             displayName: displayName ? String(displayName).slice(0, 30) : '',
@@ -948,9 +1030,9 @@ export default {
           };
           await ensureWalletAddress(env, newUser, userKey);
           await env.WITHDRAWALS.put(userKey, JSON.stringify(newUser));
-          await env.WITHDRAWALS.put(`refcode:${refCode}`, username);
+          await env.WITHDRAWALS.put(`refcode:${refCode}`, login);
           await invalidateUsersCache(env);
-          return json({ ok: true, user: sanitizeUser(newUser) });
+          return json({ ok: true, user: sanitizeUser(newUser), created: true });
         }
       }
 
@@ -1232,26 +1314,53 @@ export default {
       }
 
       if (path === '/api/admin/withdrawals/process' && request.method === 'POST') {
-        const { withdrawalId, action } = await request.json();
+        const { withdrawalId, action } = await jsonBody(request);
         if (!withdrawalId || !['approve', 'reject'].includes(action)) return json({ error: 'Invalid params' }, 400);
         const raw = await env.WITHDRAWALS.get(`withdraw:${withdrawalId}`);
         if (!raw) return json({ error: 'Not found' }, 404);
         const w = JSON.parse(raw);
         if (w.status !== 'pending') return json({ error: 'Already processed' }, 400);
-        w.status = action === 'approve' ? 'approved' : 'rejected';
-        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify(w));
+
+        const userKey = `user:${w.username.toLowerCase()}`;
+        const userRaw = await env.WITHDRAWALS.get(userKey);
+        if (!userRaw) return json({ error: 'Пользователь не найден' }, 404);
+        const user = JSON.parse(userRaw);
+        const dateStr = new Date().toLocaleString('ru-RU');
+
         if (action === 'approve') {
-          const userKey = `user:${w.username.toLowerCase()}`;
-          const userRaw = await env.WITHDRAWALS.get(userKey);
-          if (userRaw) {
-            const user = JSON.parse(userRaw);
-            user.balance = Math.max(0, (user.balance || 0) - w.amount);
-            await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-            await invalidateUsersCache(env);
-            await notifyBalance(env, user, -Number(w.amount), 'Вывод средств');
+          w.status = 'approved';
+          w.processedAt = Date.now();
+          // Средства уже списаны при заявке (заморожены) — просто фиксируем.
+          user.transactions = user.transactions || [];
+          user.transactions.push({ title: `Вывод одобрен (${w.network || 'USDT'})`, amount: Number(w.amount), positive: false, ts: Date.now(), date: dateStr });
+          if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await invalidateUsersCache(env);
+          if (user.telegramChatId) {
+            await sendSafe(env, 'sendMessage', {
+              chat_id: user.telegramChatId, parse_mode: 'HTML',
+              text: `${pe('ok')} <b>Заявка на вывод одобрена.</b>\n\n${pe('sum')} Сумма: <b>${Number(w.amount).toLocaleString('ru-RU')} ₽</b>\n${pe('globe')} Сеть: ${esc(w.network || 'USDT')}\n${pe('key')} Кошелёк: <code>${esc(w.wallet || '—')}</code>`,
+            });
+          }
+        } else {
+          w.status = 'rejected';
+          w.processedAt = Date.now();
+          // Возврат замороженной суммы
+          user.balance = r2((Number(user.balance) || 0) + Number(w.amount));
+          user.transactions = user.transactions || [];
+          user.transactions.push({ title: `Возврат вывода (отклонено)`, amount: Number(w.amount), positive: true, ts: Date.now(), date: dateStr });
+          if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
+          await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+          await invalidateUsersCache(env);
+          if (user.telegramChatId) {
+            await sendSafe(env, 'sendMessage', {
+              chat_id: user.telegramChatId, parse_mode: 'HTML',
+              text: `${pe('no')} <b>Заявка на вывод отклонена.</b>\n\nСумма <b>${Number(w.amount).toLocaleString('ru-RU')} ₽</b> возвращена на баланс.\nНапишите в поддержку для уточнения деталей.`,
+            });
           }
         }
-        return json({ ok: true });
+        await env.WITHDRAWALS.put(`withdraw:${withdrawalId}`, JSON.stringify(w));
+        return json({ ok: true, status: w.status, balance: user.balance });
       }
 
       if (path === '/api/admin/balance' && request.method === 'POST') {
@@ -1311,6 +1420,8 @@ export default {
 
       if (path === '/api/admin/message' && request.method === 'POST') {
         const { username, text } = await request.json();
+        if (!text || !String(text).trim()) return json({ error: 'Пустой текст' }, 400);
+        if (String(text).length > 4096) return json({ error: 'Текст длиннее 4096 символов' }, 400);
         const raw = await env.WITHDRAWALS.get(`user:${String(username).toLowerCase()}`);
         const chatId = raw && JSON.parse(raw).telegramChatId;
         if (!chatId) return json({ error: 'У пользователя нет Telegram' }, 400);
@@ -1318,13 +1429,29 @@ export default {
         return res.ok ? json({ ok: true }) : json({ error: res.description }, 400);
       }
 
+      // ── РАССЫЛКА (быстрая, батчами, с обработкой 429) ──
       if (path === '/api/admin/broadcast' && request.method === 'POST') {
-        const { text } = await request.json();
-        if (!text || !text.trim()) return json({ error: 'Пустой текст' }, 400);
+        const body = await jsonBody(request);
+        const text = String(body.text || '').trim();
+        if (!text) return json({ error: 'Пустой текст' }, 400);
+        if (text.length > 4096) return json({ error: 'Текст длиннее 4096 символов' }, 400);
+        if (!tg(env, 'sendMessage')) return json({ error: 'BOT_TOKEN не настроен' }, 500);
         const total = await queueBroadcast(env, { method: 'sendMessage', params: { text, parse_mode: 'HTML' } });
         if (total === null) return json({ error: 'Предыдущая рассылка ещё идёт' }, 409);
-        const q = await processQueue(env);
-        return json({ ok: true, sent: q.sent, failed: q.failed, queued: total });
+        await processQueue(env, { maxMs: 20000 });
+        return json({ ok: true, queued: total });
+      }
+
+      // ── СТАТИСТИКА БИРЖИ ──
+      if (path === '/api/admin/market-stats' && request.method === 'GET') {
+        const stats = await getMarketStats(env);
+        const today = await getMarketStats(env, 'today');
+        return json({ ok: true, stats, today });
+      }
+
+      if (path === '/api/admin/market-stats/reset' && request.method === 'POST') {
+        await env.WITHDRAWALS.delete(MARKET_STATS_KEY);
+        return json({ ok: true });
       }
 
       return json({ error: 'Not found', path }, 404);
@@ -1339,13 +1466,16 @@ export default {
     const minutes = now.getUTCMinutes();
     const hours = now.getUTCHours();
     if (hours === 21 && minutes < 5) ctx.waitUntil(accrueDailyIncome(env));
-    ctx.waitUntil(processQueue(env));
+    ctx.waitUntil(processQueue(env, { maxMs: 25000 }));
     ctx.waitUntil(marketSpawnBots(env));
-    ctx.waitUntil(marketBotBuyIfMatching(env));
+    ctx.waitUntil(marketBotTrade(env));
   }
 };
 
 // ── БИРЖА: утилиты ──
+async function jsonBody(request) {
+  try { return await request.json(); } catch (e) { return {}; }
+}
 async function marketAuth(request, env) {
   const token = getToken(request); if (!token) return null;
   const sRaw = await env.WITHDRAWALS.get(`session:${token}`); if (!sRaw) return null;
@@ -1408,6 +1538,64 @@ async function marketLotView(env, lot, cache) {
 async function marketNotify(env, user, text) {
   if (user?.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
 }
+
+/* ═══ СТАТИСТИКА БИРЖИ ═══ */
+async function getMarketStats(env, scope = 'all') {
+  let key = MARKET_STATS_KEY;
+  if (scope === 'today') {
+    const msk = new Date(Date.now() + 3 * 3600 * 1000);
+    key = MARKET_STATS_DAILY_PREFIX + msk.toISOString().slice(0, 10);
+  }
+  const raw = await env.WITHDRAWALS.get(key);
+  const empty = { deals: 0, volume: 0, fee: 0, userVolume: 0, botVolume: 0, userDeals: 0, botDeals: 0, updatedAt: 0 };
+  if (!raw) return empty;
+  try { return { ...empty, ...JSON.parse(raw) }; } catch (e) { return empty; }
+}
+async function bumpMarketStats(env, { price, buyerIsBot = false, sellerIsBot = false }) {
+  const fee = r2(Number(price) * MARKET_FEE);
+  const volume = r2(Number(price));
+  const patch = {
+    deals: 1,
+    volume,
+    fee,
+    userVolume: buyerIsBot || sellerIsBot ? 0 : volume,
+    botVolume: buyerIsBot || sellerIsBot ? volume : 0,
+    userDeals: buyerIsBot || sellerIsBot ? 0 : 1,
+    botDeals: buyerIsBot || sellerIsBot ? 1 : 0,
+  };
+  const apply = async (key) => {
+    const cur = await getMarketStats(env, key === MARKET_STATS_KEY ? 'all' : 'today');
+    const next = {
+      deals: cur.deals + 1,
+      volume: r2(cur.volume + volume),
+      fee: r2(cur.fee + fee),
+      userVolume: r2(cur.userVolume + patch.userVolume),
+      botVolume: r2(cur.botVolume + patch.botVolume),
+      userDeals: cur.userDeals + patch.userDeals,
+      botDeals: cur.botDeals + patch.botDeals,
+      updatedAt: Date.now(),
+    };
+    await env.WITHDRAWALS.put(key, JSON.stringify(next));
+  };
+  await apply(MARKET_STATS_KEY);
+  const msk = new Date(Date.now() + 3 * 3600 * 1000);
+  await apply(MARKET_STATS_DAILY_PREFIX + msk.toISOString().slice(0, 10));
+}
+
+/* ═══ ЛИМИТ БОТОВ ═══ */
+async function getBotDailyCount(env) {
+  const msk = new Date(Date.now() + 3 * 3600 * 1000);
+  const key = BOT_DAILY_KEY + ':' + msk.toISOString().slice(0, 10);
+  return Number(await env.WITHDRAWALS.get(key)) || 0;
+}
+async function bumpBotDailyCount(env) {
+  const msk = new Date(Date.now() + 3 * 3600 * 1000);
+  const key = BOT_DAILY_KEY + ':' + msk.toISOString().slice(0, 10);
+  const cur = Number(await env.WITHDRAWALS.get(key)) || 0;
+  await env.WITHDRAWALS.put(key, String(cur + 1), { expirationTtl: 60 * 60 * 48 });
+  return cur + 1;
+}
+
 async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   const sKey = `user:${lot.owner.toLowerCase()}`, bKey = `user:${buyerName.toLowerCase()}`;
   const [sRaw, bRaw] = await Promise.all([env.WITHDRAWALS.get(sKey), env.WITHDRAWALS.get(bKey)]);
@@ -1416,7 +1604,6 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   const net = r2(lot.price * (1 - MARKET_FEE));
 
   if (lot.bot) {
-    // Покупка у бота: бот отдаёт сервер, деньги уходят «системе»
     if (via === 'balance') {
       if ((Number(buyer.balance) || 0) < lot.price) return { ok: false, error: 'Недостаточно средств' };
       buyer.balance = r2(buyer.balance - lot.price);
@@ -1433,6 +1620,7 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
     await marketSaveLot(env, lot);
     await env.WITHDRAWALS.put(bKey, JSON.stringify(buyer));
     await invalidateUsersCache(env);
+    await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: true });
     await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
     return { ok: true };
   }
@@ -1456,10 +1644,12 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   await marketSaveLot(env, lot);
   await Promise.all([env.WITHDRAWALS.put(sKey, JSON.stringify(seller)), env.WITHDRAWALS.put(bKey, JSON.stringify(buyer))]);
   await invalidateUsersCache(env);
+  await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: false });
   await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
   await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   return { ok: true };
 }
+
 async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   const rKey = `user:${lot.owner.toLowerCase()}`, sKey = `user:${sellerName.toLowerCase()}`;
   const [rRaw, sRaw] = await Promise.all([env.WITHDRAWALS.get(rKey), env.WITHDRAWALS.get(sKey)]);
@@ -1479,10 +1669,12 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   await marketSaveLot(env, lot);
   await Promise.all([env.WITHDRAWALS.put(rKey, JSON.stringify(requester)), env.WITHDRAWALS.put(sKey, JSON.stringify(seller))]);
   await invalidateUsersCache(env);
+  await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: false });
   await marketNotify(env, requester, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
   return { ok: true };
 }
+
 async function marketOnCryptoPaid(env, inv) {
   const lot = await marketGetLot(env, inv.lotId, true);
   const refund = () => creditUser(env, inv.username, inv.amountRub, 'Возврат: биржа');
@@ -1492,17 +1684,17 @@ async function marketOnCryptoPaid(env, inv) {
   if (!r.ok) await refund();
 }
 
-// ── БИРЖА: боты ──
+/* ═══ БИРЖА: БОТЫ ═══ */
 async function marketSpawnBots(env) {
   const now = Date.now();
   const lastRaw = await env.WITHDRAWALS.get('market_bots_last');
   const last = Number(lastRaw) || 0;
-  if (now - last < 10 * 60 * 1000) return;
+  if (now - last < 8 * 60 * 1000) return;
   await env.WITHDRAWALS.put('market_bots_last', String(now), { expirationTtl: 3600 });
 
   const metas = await marketListMeta(env);
   const active = metas.filter(x => x.s === 'active' && x.bot);
-  if (active.length >= 8) return;
+  if (active.length >= BOT_MAX_ACTIVE_LOTS) return;
 
   const models = Object.values(SERVER_CATALOG).filter(m => m.price <= BOT_MODELS_MAX_PRICE);
   const model = models[Math.floor(Math.random() * models.length)];
@@ -1521,32 +1713,101 @@ async function marketSpawnBots(env) {
   await marketSaveLot(env, lot);
 }
 
-async function marketBotBuyIfMatching(env) {
+/* Боты торгуют: покупают у пользователей (по их sell-заявкам), у других ботов
+   и продают пользователям. Лимит — BOT_DAILY_LIMIT сделок в день. */
+async function marketBotTrade(env) {
+  if (await getBotDailyCount(env) >= BOT_DAILY_LIMIT) return;
+
   const metas = await marketListMeta(env);
-  const userLots = metas.filter(x => x.m === 'buy' && x.s === 'active' && !x.bot);
-  if (!userLots.length) return;
   const now = Date.now();
-  for (const meta of userLots.slice(0, 10)) {
-    // шанс 25% что бот захочет купить
-    if (Math.random() > 0.25) continue;
+  const activeSell = metas.filter(x => x.m === 'sell' && x.s === 'active');
+  const activeBuy = metas.filter(x => x.m === 'buy' && x.s === 'active');
+  const userSell = activeSell.filter(x => !x.bot);
+  const userBuy = activeBuy.filter(x => !x.bot);
+  const botBuy = activeBuy.filter(x => x.bot);
+
+  // 1) Бот-покупатель исполняет пользовательскую sell-заявку (пользователь хочет продать сервер)
+  for (const meta of userSell.slice(0, 12)) {
+    if (await getBotDailyCount(env) >= BOT_DAILY_LIMIT) return;
+    if (Math.random() > 0.35) continue;
+    const botLot = botBuy.find(b => b.mid === meta.mid);
+    if (!botLot) continue;
+    const lot = await marketGetLot(env, meta.id);
+    if (!lot || lot.status !== 'active') continue;
+    const sellerKey = `user:${lot.owner.toLowerCase()}`;
+    const sellerRaw = await env.WITHDRAWALS.get(sellerKey);
+    if (!sellerRaw) continue;
+    const seller = JSON.parse(sellerRaw);
+    const srvIdx = (seller.servers || []).findIndex(x => x.modelId === lot.modelId && x.status === 'rented' && !x.locked);
+    if (srvIdx < 0) continue;
+
+    const price = lot.price;
+    const net = r2(price * (1 - MARKET_FEE));
+    const [srv] = seller.servers.splice(srvIdx, 1);
+    seller.balance = r2((Number(seller.balance) || 0) + net);
+    txPush(seller, `Биржа: продажа ${lot.modelName} (бот)`, net, true);
+    seller.marketDeals = (seller.marketDeals || 0) + 1;
+    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = botLot.o;
+    await marketSaveLot(env, lot);
+    const botLotFull = await marketGetLot(env, botLot.id, true);
+    if (botLotFull) { botLotFull.status = 'sold'; botLotFull.soldAt = now; await marketSaveLot(env, botLotFull); }
+    await env.WITHDRAWALS.put(sellerKey, JSON.stringify(seller));
+    await invalidateUsersCache(env);
+    await bumpBotDailyCount(env);
+    await bumpMarketStats(env, { price, buyerIsBot: true, sellerIsBot: false });
+    await marketNotify(env, seller, `${pe('server')} <b>Ваш сервер купили на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
+  }
+
+  // 2) Бот-продавец исполняет пользовательскую buy-заявку (пользователь хочет купить сервер)
+  for (const meta of userBuy.slice(0, 12)) {
+    if (await getBotDailyCount(env) >= BOT_DAILY_LIMIT) return;
+    if (Math.random() > 0.35) continue;
+    const botSell = activeSell.find(b => b.bot && b.mid === meta.mid);
+    if (!botSell) continue;
     const lot = await marketGetLot(env, meta.id);
     if (!lot || lot.status !== 'active') continue;
     const buyerKey = `user:${lot.owner.toLowerCase()}`;
     const buyerRaw = await env.WITHDRAWALS.get(buyerKey);
     if (!buyerRaw) continue;
-    const seller = JSON.parse(buyerRaw);
-    const idx = (seller.servers || []).findIndex(x => String(x.id) === String(lot.serverId));
-    if (idx < 0) continue;
-    const net = r2(lot.price * (1 - MARKET_FEE));
-    const [srv] = seller.servers.splice(idx, 1); delete srv.locked;
-    seller.balance = r2((Number(seller.balance) || 0) + net);
-    txPush(seller, `Биржа: продажа ${lot.modelName} (бот)`, net, true);
-    seller.marketDeals = (seller.marketDeals || 0) + 1;
-    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = `bot:${lot.id}`;
+    const buyer = JSON.parse(buyerRaw);
+    const escrow = Number(lot.escrow || lot.price) || 0;
+    if ((Number(buyer.balance) || 0) + escrow < lot.price) continue;
+
+    buyer.servers = buyer.servers || [];
+    buyer.servers.push({
+      id: `srv_${crypto.randomUUID()}`, modelId: lot.modelId, name: lot.modelName, specs: lot.specs,
+      price: lot.price, dailyIncome: lot.dailyIncome, status: 'rented', statusText: 'Арендован',
+      createdAt: now, boughtAt: now, fromMarket: true,
+    });
+    buyer.marketDeals = (buyer.marketDeals || 0) + 1;
+    // эскроу уже был списан при создании заявки — не списываем повторно
+    txPush(buyer, `Биржа: покупка ${lot.modelName} (бот)`, lot.price, false);
+    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = botSell.o;
     await marketSaveLot(env, lot);
-    await env.WITHDRAWALS.put(buyerKey, JSON.stringify(seller));
+    const botSellFull = await marketGetLot(env, botSell.id, true);
+    if (botSellFull) { botSellFull.status = 'sold'; botSellFull.soldAt = now; await marketSaveLot(env, botSellFull); }
+    await env.WITHDRAWALS.put(buyerKey, JSON.stringify(buyer));
     await invalidateUsersCache(env);
-    await marketNotify(env, seller, `${pe('server')} <b>Ваш сервер купили на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
+    await bumpBotDailyCount(env);
+    await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: true });
+    await marketNotify(env, buyer, `${pe('server')} <b>Ваша заявка исполнена ботом</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
+  }
+
+  // 3) Бот ↔ бот (для статистики и наполнения рынка)
+  for (const meta of activeSell.filter(x => x.bot).slice(0, 10)) {
+    if (await getBotDailyCount(env) >= BOT_DAILY_LIMIT) return;
+    if (Math.random() > 0.2) continue;
+    const match = activeBuy.find(b => b.bot && b.mid === meta.mid && b.id !== meta.id);
+    if (!match) continue;
+    const lot = await marketGetLot(env, meta.id, true);
+    const other = await marketGetLot(env, match.id, true);
+    if (!lot || !other || lot.status !== 'active' || other.status !== 'active') continue;
+    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = other.o;
+    other.status = 'sold'; other.soldAt = now; other.counterparty = lot.o;
+    await marketSaveLot(env, lot);
+    await marketSaveLot(env, other);
+    await bumpBotDailyCount(env);
+    await bumpMarketStats(env, { price: lot.price, buyerIsBot: true, sellerIsBot: true });
   }
 }
 
@@ -1578,7 +1839,11 @@ async function handleStarsPayment(env, sp) {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 }
-function getToken(request) { const auth = request.headers.get('Authorization'); return auth ? auth.replace('Bearer ', '').trim() : null; }
+function getToken(request) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  return auth.slice(7).trim() || null;
+}
 function generateToken() { return 'tkn_' + Date.now() + '_' + Math.random().toString(36).slice(2, 12); }
 function sanitizeUser(user) { if (!user) return user; const copy = { ...user }; delete copy.password; return copy; }
 function generateRefCode(username) {
@@ -1827,7 +2092,13 @@ async function ensureAccount(env, from, chatId) {
     if (raw) {
       const user = JSON.parse(raw);
       let changed = false;
-      if (user.telegramUsername !== (from.username || '')) { user.telegramUsername = from.username || ''; changed = true; }
+      if (user.telegramUsername !== (from.username || '')) {
+        const old = user.telegramUsername;
+        user.telegramUsername = from.username || '';
+        changed = true;
+        if (old) await env.WITHDRAWALS.delete(`tg_username:${old.toLowerCase()}`);
+        if (user.telegramUsername) await env.WITHDRAWALS.put(`tg_username:${user.telegramUsername.toLowerCase()}`, user.username);
+      }
       if (user.telegramFirstName !== (from.first_name || '')) { user.telegramFirstName = from.first_name || ''; changed = true; }
       if (user.telegramChatId !== chatId) { user.telegramChatId = chatId; changed = true; }
       if (!user.refCode) {
@@ -1919,7 +2190,7 @@ async function handleStart(env, msg) {
   }
 }
 
-// ── Рассылка ──
+// ── Рассылка (быстрая: батч, обработка 429, без блокировки) ──
 const cancelRow = [{ text: '❌ Отмена', callback_data: 'bc_cancel' }];
 function parseButtons(text) {
   const rows = [];
@@ -1956,7 +2227,11 @@ async function showPreview(env, chatId, state) {
 }
 async function queueBroadcast(env, job) {
   const existing = await env.WITHDRAWALS.get('bc_queue');
-  if (existing) { const q = JSON.parse(existing); if (Date.now() - (q.updatedAt || 0) < 10 * 60 * 1000) return null; await env.WITHDRAWALS.delete('bc_queue'); }
+  if (existing) {
+    const q = JSON.parse(existing);
+    if (Date.now() - (q.updatedAt || 0) < 10 * 60 * 1000 && q.pos < q.ids.length) return null;
+    await env.WITHDRAWALS.delete('bc_queue');
+  }
   const ids = []; let cursor;
   do {
     const list = await env.WITHDRAWALS.list({ prefix: 'tg_user:', cursor });
@@ -1968,26 +2243,40 @@ async function queueBroadcast(env, job) {
     }
     cursor = list.list_complete ? null : list.cursor;
   } while (cursor);
-  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({ ...job, ids, pos: 0, sent: 0, failed: 0, updatedAt: Date.now() }));
+  await env.WITHDRAWALS.put('bc_queue', JSON.stringify({ ...job, ids, pos: 0, sent: 0, failed: 0, skipped: 0, updatedAt: Date.now() }));
   return ids.length;
 }
-async function processQueue(env) {
+async function processQueue(env, opts = {}) {
   const raw = await env.WITHDRAWALS.get('bc_queue');
   if (!raw) return { sent: 0, failed: 0 };
   const q = JSON.parse(raw);
-  const end = Math.min(q.ids.length, q.pos + (Number(env.BROADCAST_BATCH) || 20));
-  while (q.pos < end) {
-    const res = await tg(env, q.method, { chat_id: q.ids[q.pos], ...q.params, reply_markup: q.markup });
-    if (res.error_code === 429) break;
-    res.ok ? q.sent++ : q.failed++;
-    q.pos++;
-    await new Promise(r => setTimeout(r, 50));
+  const start = Date.now();
+  const maxMs = opts.maxMs || 20000;
+  const batch = Math.min(Number(env.BROADCAST_BATCH) || 30, 30);
+  let processed = 0;
+
+  while (q.pos < q.ids.length && processed < batch && Date.now() - start < maxMs) {
+    const chatId = q.ids[q.pos];
+    const res = await tg(env, q.method, { chat_id: chatId, ...q.params, ...(q.markup ? { reply_markup: q.markup } : {}) });
+    if (res.error_code === 429) {
+      const retry = Number(res.parameters?.retry_after) || 1;
+      await new Promise(r => setTimeout(r, Math.min(retry, 5) * 1000));
+      break;
+    }
+    if (res.ok) q.sent++;
+    else if (res.error_code === 403 || res.error_code === 400) q.failed++; // заблокировал бота / чат не найден
+    else q.failed++;
+    q.pos++; processed++;
+    await new Promise(r => setTimeout(r, 25));
   }
+
   q.updatedAt = Date.now();
   if (q.pos >= q.ids.length) {
     await env.WITHDRAWALS.delete('bc_queue');
     if (env.ADMIN_ID) await tg(env, 'sendMessage', { chat_id: env.ADMIN_ID, parse_mode: 'HTML', text: `${pe('ok')} Рассылка завершена.\nОтправлено: ${q.sent}\nОшибок: ${q.failed}` });
-  } else await env.WITHDRAWALS.put('bc_queue', JSON.stringify(q));
+  } else {
+    await env.WITHDRAWALS.put('bc_queue', JSON.stringify(q));
+  }
   return q;
 }
 
@@ -2006,12 +2295,44 @@ async function handleUpdate(env, update) {
   if (cb) {
     await tg(env, 'answerCallbackQuery', { callback_query_id: cb.id });
     if (!isAdmin) return;
+    if (!cb.data) return;
     if (cb.data.startsWith('sr_')) {
       const [action, id] = cb.data.split(':');
       const res = await processServerRequest(env, id, action === 'sr_ok');
       if (!res.ok) return say(esc(res.error));
       await tg(env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
       return say(action === 'sr_ok' ? `${pe('ok')} Заявка одобрена` : `${pe('no')} Заявка отклонена`);
+    }
+    if (cb.data.startsWith('wd_')) {
+      const [action, id] = cb.data.split(':');
+      const approve = action === 'wd_ok';
+      const raw = await env.WITHDRAWALS.get(`withdraw:${id}`);
+      if (!raw) return say(esc('Заявка не найдена'));
+      const w = JSON.parse(raw);
+      if (w.status !== 'pending') return say(esc('Заявка уже обработана'));
+      const userKey = `user:${w.username.toLowerCase()}`;
+      const userRaw = await env.WITHDRAWALS.get(userKey);
+      if (!userRaw) return say(esc('Пользователь не найден'));
+      const user = JSON.parse(userRaw);
+      const dateStr = new Date().toLocaleString('ru-RU');
+      if (approve) {
+        w.status = 'approved'; w.processedAt = Date.now();
+        user.transactions = user.transactions || [];
+        user.transactions.push({ title: `Вывод одобрен (${w.network || 'USDT'})`, amount: Number(w.amount), positive: false, ts: Date.now(), date: dateStr });
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text: `${pe('ok')} <b>Заявка на вывод одобрена.</b>\n\n${pe('sum')} Сумма: <b>${Number(w.amount).toLocaleString('ru-RU')} ₽</b>` });
+      } else {
+        w.status = 'rejected'; w.processedAt = Date.now();
+        user.balance = r2((Number(user.balance) || 0) + Number(w.amount));
+        user.transactions = user.transactions || [];
+        user.transactions.push({ title: `Возврат вывода (отклонено)`, amount: Number(w.amount), positive: true, ts: Date.now(), date: dateStr });
+        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
+        if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text: `${pe('no')} <b>Заявка на вывод отклонена.</b>\nСумма <b>${Number(w.amount).toLocaleString('ru-RU')} ₽</b> возвращена на баланс.` });
+      }
+      await env.WITHDRAWALS.put(`withdraw:${id}`, JSON.stringify(w));
+      await invalidateUsersCache(env);
+      await tg(env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } });
+      return say(approve ? `${pe('ok')} Вывод одобрен` : `${pe('no')} Вывод отклонён, средства возвращены`);
     }
     if (cb.data.startsWith('vr_')) {
       const [action, id] = cb.data.split(':');
@@ -2056,7 +2377,7 @@ async function handleUpdate(env, update) {
       const total = await queueBroadcast(env, { method: state.method, params: state.params, markup: state.markup });
       if (total === null) return say(`${pe('info')} Предыдущая рассылка ещё идёт. Дождитесь её окончания.`);
       await say(`${pe('rocket')} Начинаю рассылку. Получателей: ${total}`);
-      return processQueue(env);
+      return processQueue(env, { maxMs: 25000 });
     }
     return;
   }
@@ -2064,6 +2385,11 @@ async function handleUpdate(env, update) {
   const command = (msg.text || '').split(/[\s@]/)[0];
   if (command === '/start') return handleStart(env, msg);
   if (command === '/id') return say(`${pe('key')} <b>Ваш ID:</b> <code>${from.id}</code>`);
+  if (command === '/cancel') {
+    if (!isAdmin) return;
+    await env.WITHDRAWALS.delete('bc_state');
+    return say(`${pe('no')} Отменено.`);
+  }
   if (command === '/admin') {
     if (!isAdmin) return say(`${pe('deny')} <b>У вас нет доступа.</b>`);
     return say(`${pe('key')} <b>Админ-панель</b>`, [[{ text: 'Создать рассылку', callback_data: 'bc_new', icon_custom_emoji_id: '5983399041197675256', style: 'primary' }]]);
@@ -2184,7 +2510,7 @@ async function verifyInitData(env, initData) {
       return { ok: false, error: 'bad_signature', message: 'Проверьте BOT_TOKEN в Worker (должен быть токен бота @serverinvestapp)' };
     }
     const authDate = Number(params.get('auth_date'));
-    if (authDate && Date.now() / 1000 - authDate > 86400 * 7) return { ok: false, error: 'expired', message: 'Данные Telegram устарели. Перезапустите приложение.' };
+    if (authDate && Date.now() / 1000 - authDate > 86400) return { ok: false, error: 'expired', message: 'Данные Telegram устарели. Перезапустите приложение.' };
     return { ok: true };
   } catch (e) {
     console.error('verifyInitData error:', e.stack || e.message);
