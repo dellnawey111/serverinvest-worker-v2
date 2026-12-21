@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.19: верификация (заявка + телефон + доп. инфо), блокировка выводов/переводов до верификации,
-//        бейдж (приписка), смена имени после верификации, сообщение при одобрении с premium-эмодзи
+// v3.20: биржа (боты, скрытые имена, комиссия 8%, создание объявлений,
+//        заморозка средств, Crypto Pay, боты-покупатели/продавцы)
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -62,6 +62,20 @@ const CACHE_USERS_TTL = 15 * 60 * 1000;
 const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
 const CACHE_LEADERBOARD_TTL = 30 * 60 * 1000;
 
+// ── БИРЖА ──
+const MARKET_PAY_MS = 10 * 60 * 1000;       // срок оплаты по умолчанию
+const MARKET_PAY_OPTIONS_MS = [10 * 60 * 1000, 30 * 60 * 1000];
+const MARKET_FEE = 0.08;                    // комиссия 8%
+const MARKET_MIN_PRICE = 100;
+const MARKET_MAX_PRICE = 5000000;
+const MARKET_MAX_ACTIVE = 10;
+
+const BOT_ALIAS_WORDS = ['Lunar','Nova','Mist','Orbit','Pixel','Rune','Kite','Vortex','Echo','Frost','Aster','Lynx','Dune','Iris','Nimbus','Sable','Terra','Vega','Wisp','Zephyr','Kairo','Maze','Onyx','Pulse','Quartz'];
+const BOT_ALIAS_NAMES = ['Lisohd','Isnbs','Korvi','Tarn','Yuno','Bexa','Miro','Quill','Fenn','Sova','Rook','Juno','Vale','Dax','Lumi','Neko','Taro','Vex','Rift','Sora'];
+const BOT_MODELS_MAX_PRICE = 28000;         // боты продают до Ultra
+
+const r2 = n => Math.round(Number(n) * 100) / 100;
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -77,7 +91,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.19', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.20', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -226,7 +240,6 @@ export default {
         return json({ ok: true });
       }
 
-      // ── СМЕНА ИМЕНИ (только после верификации) ──
       if (path === '/api/user/change-name' && request.method === 'POST') {
         const user = await getSessionUser(env, request);
         if (!user) return json({ error: 'Unauthorized' }, 401);
@@ -790,7 +803,6 @@ export default {
           ranked = await buildLeaderboard(env);
           await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
         }
-        // приписка и верификация берутся свежими, а не из 30-минутного кеша
         const top = await Promise.all(ranked.slice(0, 10).map(async e => {
           if (!e.isReal || !e.username) return e;
           try {
@@ -1328,15 +1340,12 @@ export default {
     const hours = now.getUTCHours();
     if (hours === 21 && minutes < 5) ctx.waitUntil(accrueDailyIncome(env));
     ctx.waitUntil(processQueue(env));
+    ctx.waitUntil(marketSpawnBots(env));
+    ctx.waitUntil(marketBotBuyIfMatching(env));
   }
 };
 
-// ── БИРЖА СЕРВЕРОВ ──
-const MARKET_PAY_MS = 10 * 60 * 1000;      // срок оплаты через Crypto Pay
-const MARKET_FEE = 0;                      // комиссия с продавца (0.03 = 3%)
-const MARKET_MIN_PRICE = 100, MARKET_MAX_PRICE = 5000000, MARKET_MAX_ACTIVE = 10;
-const r2 = n => Math.round(Number(n) * 100) / 100;
-
+// ── БИРЖА: утилиты ──
 async function marketAuth(request, env) {
   const token = getToken(request); if (!token) return null;
   const sRaw = await env.WITHDRAWALS.get(`session:${token}`); if (!sRaw) return null;
@@ -1351,13 +1360,16 @@ function txPush(user, title, amount, positive) {
 }
 async function marketSaveLot(env, lot) {
   await env.WITHDRAWALS.put(`market:lot:${lot.id}`, JSON.stringify(lot), {
-    metadata: { m: lot.mode, s: lot.status, o: lot.owner, mid: lot.modelId, p: lot.price, c: lot.createdAt, ru: lot.reservedUntil || 0, cp: lot.counterparty || '' },
+    metadata: { m: lot.mode, s: lot.status, o: lot.owner, mid: lot.modelId || '', p: lot.price, c: lot.createdAt, ru: lot.reservedUntil || 0, cp: lot.counterparty || '', bot: lot.bot ? 1 : 0 },
   });
 }
 async function marketGetLot(env, id, raw = false) {
   const t = await env.WITHDRAWALS.get(`market:lot:${id}`); if (!t) return null;
   const lot = JSON.parse(t);
-  if (!raw && lot.status === 'reserved' && (lot.reservedUntil || 0) < Date.now()) { lot.status = 'active'; delete lot.reservedBy; delete lot.reservedUntil; }
+  if (!raw && lot.status === 'reserved' && (lot.reservedUntil || 0) < Date.now()) {
+    lot.status = 'active'; delete lot.reservedBy; delete lot.reservedUntil;
+    await marketSaveLot(env, lot);
+  }
   return lot;
 }
 async function marketListMeta(env) {
@@ -1369,25 +1381,64 @@ async function marketListMeta(env) {
   } while (cursor);
   return out;
 }
+function randomBotAlias(seed = '') {
+  let h = 2166136261;
+  for (const c of String(seed)) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  const a = BOT_ALIAS_WORDS[Math.abs(h) % BOT_ALIAS_WORDS.length];
+  const b = BOT_ALIAS_NAMES[Math.abs(h >> 8) % BOT_ALIAS_NAMES.length];
+  return `${a} ${b}`;
+}
 async function marketLotView(env, lot, cache) {
   let o = cache[lot.owner];
-  if (o === undefined) { const raw = await env.WITHDRAWALS.get(`user:${lot.owner.toLowerCase()}`); o = cache[lot.owner] = raw ? JSON.parse(raw) : null; }
+  if (o === undefined) {
+    if (lot.bot) { o = null; cache[lot.owner] = null; }
+    else { const raw = await env.WITHDRAWALS.get(`user:${lot.owner.toLowerCase()}`); o = cache[lot.owner] = raw ? JSON.parse(raw) : null; }
+  }
+  const alias = lot.bot ? (lot.alias || randomBotAlias(lot.id)) : randomBotAlias(lot.owner || lot.id);
   return {
     id: lot.id, mode: lot.mode, status: lot.status, modelId: lot.modelId, modelName: lot.modelName, specs: lot.specs,
     dailyIncome: lot.dailyIncome, price: lot.price, createdAt: lot.createdAt, soldAt: lot.soldAt || null,
-    seller: o ? userDisplayName(o) : 'Пользователь', sellerVerified: !!o?.verified, sellerBadge: o?.badge || '', sellerDeals: o?.marketDeals || 0,
-    methods: lot.mode === 'buy' ? ['balance', 'crypto'] : ['balance'], payMinutes: MARKET_PAY_MS / 60000,
+    seller: alias, sellerVerified: lot.bot ? false : !!o?.verified, sellerBadge: lot.bot ? '' : (o?.badge || ''),
+    sellerDeals: lot.bot ? (lot.botDeals || 0) : (o?.marketDeals || 0),
+    methods: lot.mode === 'buy' ? ['balance', 'crypto'] : ['balance'],
+    payMinutes: Math.round((lot.payMs || MARKET_PAY_MS) / 60000),
+    bot: !!lot.bot,
   };
 }
 async function marketNotify(env, user, text) {
   if (user?.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
 }
-// Продажа сервера с объявления «продаю»: покупатель платит с баланса (или Crypto Pay — деньги уже получены)
 async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   const sKey = `user:${lot.owner.toLowerCase()}`, bKey = `user:${buyerName.toLowerCase()}`;
   const [sRaw, bRaw] = await Promise.all([env.WITHDRAWALS.get(sKey), env.WITHDRAWALS.get(bKey)]);
-  if (!sRaw || !bRaw) return { ok: false, error: 'Пользователь не найден' };
-  const seller = JSON.parse(sRaw), buyer = JSON.parse(bRaw);
+  if (!bRaw) return { ok: false, error: 'Пользователь не найден' };
+  const buyer = JSON.parse(bRaw);
+  const net = r2(lot.price * (1 - MARKET_FEE));
+
+  if (lot.bot) {
+    // Покупка у бота: бот отдаёт сервер, деньги уходят «системе»
+    if (via === 'balance') {
+      if ((Number(buyer.balance) || 0) < lot.price) return { ok: false, error: 'Недостаточно средств' };
+      buyer.balance = r2(buyer.balance - lot.price);
+      txPush(buyer, `Биржа: покупка ${lot.modelName}`, lot.price, false);
+    }
+    buyer.servers = buyer.servers || [];
+    buyer.servers.push({
+      id: `srv_${crypto.randomUUID()}`, modelId: lot.modelId, name: lot.modelName, specs: lot.specs,
+      price: lot.price, dailyIncome: lot.dailyIncome, status: 'rented', statusText: 'Арендован',
+      createdAt: Date.now(), boughtAt: Date.now(), fromMarket: true,
+    });
+    buyer.marketDeals = (buyer.marketDeals || 0) + 1;
+    lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = buyer.username;
+    await marketSaveLot(env, lot);
+    await env.WITHDRAWALS.put(bKey, JSON.stringify(buyer));
+    await invalidateUsersCache(env);
+    await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
+    return { ok: true };
+  }
+
+  if (!sRaw) return { ok: false, error: 'Продавец не найден' };
+  const seller = JSON.parse(sRaw);
   const idx = (seller.servers || []).findIndex(x => String(x.id) === String(lot.serverId));
   if (idx < 0) return { ok: false, error: 'Сервер больше недоступен' };
   if (via === 'balance') {
@@ -1395,7 +1446,6 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
     buyer.balance = r2(buyer.balance - lot.price);
     txPush(buyer, `Биржа: покупка ${lot.modelName}`, lot.price, false);
   }
-  const net = r2(lot.price * (1 - MARKET_FEE));
   const [srv] = seller.servers.splice(idx, 1); delete srv.locked;
   buyer.servers = buyer.servers || [];
   buyer.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: Date.now(), fromMarket: true });
@@ -1403,14 +1453,13 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   txPush(seller, `Биржа: продажа ${lot.modelName}`, net, true);
   seller.marketDeals = (seller.marketDeals || 0) + 1; buyer.marketDeals = (buyer.marketDeals || 0) + 1;
   lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = buyer.username; delete lot.reservedBy; delete lot.reservedUntil;
-  await marketSaveLot(env, lot);                       // сначала лот: повторная сделка невозможна
+  await marketSaveLot(env, lot);
   await Promise.all([env.WITHDRAWALS.put(sKey, JSON.stringify(seller)), env.WITHDRAWALS.put(bKey, JSON.stringify(buyer))]);
   await invalidateUsersCache(env);
-  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽`);
+  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
   await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   return { ok: true };
 }
-// Заявка «куплю»: сумма уже заморожена у заявителя, продавец отдаёт свой сервер
 async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   const rKey = `user:${lot.owner.toLowerCase()}`, sKey = `user:${sellerName.toLowerCase()}`;
   const [rRaw, sRaw] = await Promise.all([env.WITHDRAWALS.get(rKey), env.WITHDRAWALS.get(sKey)]);
@@ -1431,10 +1480,9 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   await Promise.all([env.WITHDRAWALS.put(rKey, JSON.stringify(requester)), env.WITHDRAWALS.put(sKey, JSON.stringify(seller))]);
   await invalidateUsersCache(env);
   await marketNotify(env, requester, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
-  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽`);
+  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
   return { ok: true };
 }
-// Crypto Pay: счёт оплачен → завершаем сделку, а если лот уже ушёл — возвращаем деньги на баланс
 async function marketOnCryptoPaid(env, inv) {
   const lot = await marketGetLot(env, inv.lotId, true);
   const refund = () => creditUser(env, inv.username, inv.amountRub, 'Возврат: биржа');
@@ -1442,6 +1490,64 @@ async function marketOnCryptoPaid(env, inv) {
   if (!lot || lot.status === 'sold' || lot.status === 'cancelled' || takenByOther) return refund();
   const r = await marketCompleteBuyOffer(env, lot, inv.username, 'crypto');
   if (!r.ok) await refund();
+}
+
+// ── БИРЖА: боты ──
+async function marketSpawnBots(env) {
+  const now = Date.now();
+  const lastRaw = await env.WITHDRAWALS.get('market_bots_last');
+  const last = Number(lastRaw) || 0;
+  if (now - last < 10 * 60 * 1000) return;
+  await env.WITHDRAWALS.put('market_bots_last', String(now), { expirationTtl: 3600 });
+
+  const metas = await marketListMeta(env);
+  const active = metas.filter(x => x.s === 'active' && x.bot);
+  if (active.length >= 8) return;
+
+  const models = Object.values(SERVER_CATALOG).filter(m => m.price <= BOT_MODELS_MAX_PRICE);
+  const model = models[Math.floor(Math.random() * models.length)];
+  if (!model) return;
+  const mode = Math.random() < 0.6 ? 'buy' : 'sell';
+  const markup = 1 + (Math.random() * 0.08 - 0.02);
+  const price = r2(Math.round(model.price * markup / 100) * 100);
+  const id = `bot_${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const alias = randomBotAlias(id);
+  const lot = {
+    id, mode, status: 'active', owner: `bot:${id}`, bot: true, alias,
+    modelId: model.id, modelName: model.name, specs: model.specs, dailyIncome: model.dailyIncome,
+    price, createdAt: now, payMs: MARKET_PAY_OPTIONS_MS[Math.floor(Math.random() * 2)],
+    botDeals: Math.floor(5 + Math.random() * 40),
+  };
+  await marketSaveLot(env, lot);
+}
+
+async function marketBotBuyIfMatching(env) {
+  const metas = await marketListMeta(env);
+  const userLots = metas.filter(x => x.m === 'buy' && x.s === 'active' && !x.bot);
+  if (!userLots.length) return;
+  const now = Date.now();
+  for (const meta of userLots.slice(0, 10)) {
+    // шанс 25% что бот захочет купить
+    if (Math.random() > 0.25) continue;
+    const lot = await marketGetLot(env, meta.id);
+    if (!lot || lot.status !== 'active') continue;
+    const buyerKey = `user:${lot.owner.toLowerCase()}`;
+    const buyerRaw = await env.WITHDRAWALS.get(buyerKey);
+    if (!buyerRaw) continue;
+    const seller = JSON.parse(buyerRaw);
+    const idx = (seller.servers || []).findIndex(x => String(x.id) === String(lot.serverId));
+    if (idx < 0) continue;
+    const net = r2(lot.price * (1 - MARKET_FEE));
+    const [srv] = seller.servers.splice(idx, 1); delete srv.locked;
+    seller.balance = r2((Number(seller.balance) || 0) + net);
+    txPush(seller, `Биржа: продажа ${lot.modelName} (бот)`, net, true);
+    seller.marketDeals = (seller.marketDeals || 0) + 1;
+    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = `bot:${lot.id}`;
+    await marketSaveLot(env, lot);
+    await env.WITHDRAWALS.put(buyerKey, JSON.stringify(seller));
+    await invalidateUsersCache(env);
+    await marketNotify(env, seller, `${pe('server')} <b>Ваш сервер купили на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
+  }
 }
 
 // ── ПОПОЛНЕНИЕ TELEGRAM STARS ──
@@ -1688,11 +1794,6 @@ async function accrueDailyIncome(env) {
   await env.WITHDRAWALS.delete(lockKey);
   await invalidateUsersCache(env);
 }
-
-// ── ФЕЙКИ/НАКРУТКА (не вызываются) ──
-async function handleContestFakes(env) { /* ... без изменений ... */ }
-async function spawnFakeContestUser(env) { /* ... без изменений ... */ }
-async function bumpActiveReferrals(env) { /* ... без изменений ... */ }
 
 // ═══════════════════════════════════════════════════════════
 // TELEGRAM-БОТ
