@@ -1,8 +1,8 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.23: продажа/покупка у ботов, комиссия 8% только в статистику,
-//        продажа любого сервера, боты без лимита,
-//        spawn раз в 15 мин, trade раз в 5 мин, TTL для KV
+// v3.24: боты спавн/торговля раз в 10 мин, бот-продавец только
+//        standart/business/ultra, бот-покупатель — любая модель
+//        и любая цена; исправлены баги биржи и пагинация KV
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -73,18 +73,20 @@ const MARKET_MAX_PRICE = 5000000;
 const MARKET_MAX_ACTIVE = 10;
 
 // Боты
-const BOT_SPAWN_INTERVAL_MS = 15 * 60 * 1000; // новое объявление раз в 15 мин
-const BOT_TRADE_INTERVAL_MS = 5 * 60 * 1000;  // матчинг раз в 5 мин
+const BOT_SPAWN_INTERVAL_MS = 10 * 60 * 1000; // новое объявление раз в 10 мин
+const BOT_TRADE_INTERVAL_MS = 10 * 60 * 1000; // матчинг раз в 10 мин
 const BOT_MAX_ACTIVE_LOTS = 8;
-const BOT_MODELS_MAX_PRICE = 28000;
+const BOT_MODELS_MAX_PRICE = 28000;            // бот-продавец: только standart/business/ultra
+const BOT_SELL_MODELS = ['standart', 'business', 'ultra'];
 const BOT_TRADES_PER_RUN = 3;
+const BOT_TRADE_CHANCE = 0.7;
 
 const BOT_ALIAS_WORDS = ['Lunar','Nova','Mist','Orbit','Pixel','Rune','Kite','Vortex','Echo','Frost','Aster','Lynx','Dune','Iris','Nimbus','Sable','Terra','Vega','Wisp','Zephyr','Kairo','Maze','Onyx','Pulse','Quartz'];
 const BOT_ALIAS_NAMES = ['Lisohd','Isnbs','Korvi','Tarn','Yuno','Bexa','Miro','Quill','Fenn','Sova','Rook','Juno','Vale','Dax','Lumi','Neko','Taro','Vex','Rift','Sora'];
 
 // KV TTL
-const LOT_CLOSED_TTL_S = 60 * 60 * 24 * 30;   // закрытые лоты живут 30 дней
-const STATS_DAY_TTL_S = 60 * 60 * 24 * 120;   // дневная статистика 120 дней
+const LOT_CLOSED_TTL_S = 60 * 60 * 24 * 30;
+const STATS_DAY_TTL_S = 60 * 60 * 24 * 120;
 
 const MARKET_STATS_KEY = 'market_stats';
 const MARKET_STATS_DAILY_PREFIX = 'market_stats:day:';
@@ -106,7 +108,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.23', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.24', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -1047,6 +1049,21 @@ export default {
         if (raw) {
           try {
             const user = JSON.parse(raw);
+            // Возврат эскроу по активным заявкам на покупку и снятие locked с серверов
+            const metas = await marketListMeta(env);
+            for (const m of metas) {
+              const lot = await marketGetLot(env, m.id, true);
+              if (!lot || lot.bot) continue;
+              if (lot.owner.toLowerCase() === user.username.toLowerCase()) {
+                if (lot.status === 'active' || lot.status === 'reserved') {
+                  lot.status = 'cancelled'; lot.cancelledAt = Date.now();
+                  await marketSaveLot(env, lot);
+                  if (lot.mode === 'sell' && lot.escrow) {
+                    user.balance = r2((Number(user.balance) || 0) + lot.escrow);
+                  }
+                }
+              }
+            }
             if (user.refCode) await env.WITHDRAWALS.delete(`refcode:${user.refCode}`);
             if (user.telegramChatId) await env.WITHDRAWALS.delete(`tg_user:${user.telegramChatId}`);
             if (user.walletAddress) await env.WITHDRAWALS.delete(`wallet:${user.walletAddress}`);
@@ -1620,7 +1637,6 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
     await env.WITHDRAWALS.put(bKey, JSON.stringify(buyer));
     await invalidateUsersCache(env);
 
-    // Комиссия 8% — только в статистику, продавцу-боту ничего не начисляется
     await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: true });
     await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
     return { ok: true };
@@ -1672,7 +1688,6 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   if (!sRaw) return { ok: false, error: 'Пользователь не найден' };
   const seller = JSON.parse(sRaw);
 
-  // Найти сервер: любой статус, не locked
   const srvIdx = serverId
     ? (seller.servers || []).findIndex(x => String(x.id) === String(serverId) && !x.locked)
     : (seller.servers || []).findIndex(x => x.modelId === lot.modelId && !x.locked);
@@ -1731,13 +1746,15 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
 async function marketOnCryptoPaid(env, inv) {
   const lot = await marketGetLot(env, inv.lotId, true);
   const refund = () => creditUser(env, inv.username, inv.amountRub, 'Возврат: биржа');
-  const takenByOther = lot && lot.reservedBy && lot.reservedBy !== inv.username && (lot.reservedUntil || 0) > Date.now();
-  if (!lot || lot.status === 'sold' || lot.status === 'cancelled' || takenByOther) return refund();
+  // Резерв должен быть актуален: статус reserved, тот же покупатель, не истёк
+  if (!lot || lot.status !== 'reserved' || lot.reservedBy !== inv.username || (lot.reservedUntil || 0) <= Date.now()) {
+    return refund();
+  }
   const r = await marketCompleteBuyOffer(env, lot, inv.username, 'crypto');
   if (!r.ok) await refund();
 }
 
-/* ═══ БОТЫ: СПАВН РАЗ В 15 МИН ═══ */
+/* ═══ БОТЫ: СПАВН РАЗ В 10 МИН ═══ */
 async function marketSpawnBots(env) {
   const now = Date.now();
   const lastRaw = await env.WITHDRAWALS.get('market_bots_last');
@@ -1746,15 +1763,28 @@ async function marketSpawnBots(env) {
   await env.WITHDRAWALS.put('market_bots_last', String(now), { expirationTtl: 3600 });
 
   const metas = await marketListMeta(env);
-  const active = metas.filter(x => x.s === 'active' && x.bot);
-  if (active.length >= BOT_MAX_ACTIVE_LOTS) return;
+  const activeBots = metas.filter(x => x.bot && (x.s === 'active' || x.s === 'reserved'));
+  if (activeBots.length >= BOT_MAX_ACTIVE_LOTS) return;
 
-  const models = Object.values(SERVER_CATALOG).filter(m => m.price <= BOT_MODELS_MAX_PRICE);
+  const mode = Math.random() < 0.5 ? 'buy' : 'sell';
+
+  // Бот-продавец (mode:'buy') — только standart/business/ultra
+  // Бот-покупатель (mode:'sell') — любая модель, любая цена
+  const models = mode === 'buy'
+    ? BOT_SELL_MODELS.map(id => SERVER_CATALOG[id]).filter(Boolean)
+    : Object.values(SERVER_CATALOG);
+
   const model = models[Math.floor(Math.random() * models.length)];
   if (!model) return;
-  const mode = Math.random() < 0.5 ? 'buy' : 'sell';
-  const markup = 1 + (Math.random() * 0.08 - 0.02);
+
+  // Цена:
+  // - бот-продавец: около рыночной (-2%..+6%)
+  // - бот-покупатель: щедрая (+5%..+20%), чтобы пользователь-продавец выбрал его
+  const markup = mode === 'buy'
+    ? 1 + (Math.random() * 0.08 - 0.02)
+    : 1 + (Math.random() * 0.15 + 0.05);
   const price = r2(Math.round(model.price * markup / 100) * 100);
+
   const id = `bot_${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const alias = randomBotAlias(id);
   const lot = {
@@ -1766,7 +1796,7 @@ async function marketSpawnBots(env) {
   await marketSaveLot(env, lot);
 }
 
-/* ═══ БОТЫ: МАТЧИНГ РАЗ В 5 МИН ═══
+/* ═══ БОТЫ: МАТЧИНГ РАЗ В 10 МИН ═══
    mode:'buy'  = лот на продажу (владелец продаёт сервер)
    mode:'sell' = заявка на покупку (владелец покупает, эскроу заморожен)
 */
@@ -1780,19 +1810,22 @@ async function marketBotTrade(env) {
   let done = 0;
   const metas = await marketListMeta(env);
   const activeSell = metas.filter(x => x.m === 'sell' && x.s === 'active');
-  const activeBuy = metas.filter(x => x.m === 'buy' && x.s === 'active');
+  const activeBuy  = metas.filter(x => x.m === 'buy'  && x.s === 'active');
 
-  // 1) Бот-покупатель (bot, mode:'sell') покупает у пользователя по его лоту на продажу (user, mode:'buy')
-  const botBuyers = activeSell.filter(x => x.bot);
+  // 1) Бот-покупатель (mode:'sell', bot) покупает у пользователя-продавца (mode:'buy', !bot)
+  //    Бот соглашается на ЛЮБУЮ цену пользователя (цена берётся из лота пользователя).
+  const botBuyers   = activeSell.filter(x => x.bot);
   const userSellers = activeBuy.filter(x => !x.bot);
   for (const ub of userSellers) {
     if (done >= BOT_TRADES_PER_RUN) break;
     const match = botBuyers.find(b => b.mid === ub.mid);
     if (!match) continue;
-    if (Math.random() > 0.4) continue;
+    if (Math.random() > BOT_TRADE_CHANCE) continue;
+
     const lot = await marketGetLot(env, ub.id);
     const botLot = await marketGetLot(env, match.id, true);
     if (!lot || !botLot || lot.status !== 'active' || botLot.status !== 'active') continue;
+
     const sellerKey = `user:${lot.owner.toLowerCase()}`;
     const sellerRaw = await env.WITHDRAWALS.get(sellerKey);
     if (!sellerRaw) continue;
@@ -1802,7 +1835,7 @@ async function marketBotTrade(env) {
 
     const [srv] = seller.servers.splice(srvIdx, 1);
     delete srv.locked;
-    seller.balance = r2((Number(seller.balance) || 0) + lot.price); // полная цена, 8% в статистику
+    seller.balance = r2((Number(seller.balance) || 0) + lot.price);
     txPush(seller, `Биржа: продажа ${lot.modelName} (бот)`, lot.price, true);
     seller.marketDeals = (seller.marketDeals || 0) + 1;
 
@@ -1817,34 +1850,28 @@ async function marketBotTrade(env) {
     done++;
   }
 
-  // 2) Бот-продавец (bot, mode:'buy') продаёт пользователю по его заявке на покупку (user, mode:'sell')
+  // 2) Бот-продавец (mode:'buy', bot) продаёт пользователю-покупателю (mode:'sell', !bot)
+  //    Цена сделки = эскроу пользователя (сколько он заморозил под заявку).
   const botSellers = activeBuy.filter(x => x.bot);
   const userBuyers = activeSell.filter(x => !x.bot);
   for (const ub of userBuyers) {
     if (done >= BOT_TRADES_PER_RUN) break;
     const match = botSellers.find(b => b.mid === ub.mid);
     if (!match) continue;
-    if (Math.random() > 0.4) continue;
+    if (Math.random() > BOT_TRADE_CHANCE) continue;
+
     const lot = await marketGetLot(env, ub.id);
     const botLot = await marketGetLot(env, match.id, true);
     if (!lot || !botLot || lot.status !== 'active' || botLot.status !== 'active') continue;
+
     const buyerKey = `user:${lot.owner.toLowerCase()}`;
     const buyerRaw = await env.WITHDRAWALS.get(buyerKey);
     if (!buyerRaw) continue;
     const buyer = JSON.parse(buyerRaw);
 
-    // цена берётся из лота бота (он выставил её изначально)
-    const price = botLot.price;
-    // эскроу у пользователя = lot.escrow (он заморозил под свою заявку)
     const escrow = Number(lot.escrow || lot.price) || 0;
-    if (price > escrow + (Number(buyer.balance) || 0)) continue;
-
-    // Если цена бота меньше эскроу — вернуть разницу
-    const refund = r2(escrow - price);
-    if (refund > 0) {
-      buyer.balance = r2((Number(buyer.balance) || 0) + refund);
-      txPush(buyer, `Биржа: возврат разницы по заявке ${lot.modelName}`, refund, true);
-    }
+    if (escrow <= 0) continue;
+    const price = escrow;
 
     buyer.servers = buyer.servers || [];
     buyer.servers.push({
@@ -1853,7 +1880,6 @@ async function marketBotTrade(env) {
       createdAt: now, boughtAt: now, fromMarket: true,
     });
     buyer.marketDeals = (buyer.marketDeals || 0) + 1;
-    txPush(buyer, `Биржа: покупка ${lot.modelName} (бот)`, price, false);
 
     lot.status = 'sold'; lot.soldAt = now; lot.counterparty = botLot.owner;
     botLot.status = 'sold'; botLot.soldAt = now; botLot.counterparty = buyer.username;
@@ -1871,7 +1897,7 @@ async function marketBotTrade(env) {
     if (done >= BOT_TRADES_PER_RUN) break;
     const match = botBuyers.find(b => b.mid === bs.mid && b.id !== bs.id);
     if (!match) continue;
-    if (Math.random() > 0.25) continue;
+    if (Math.random() > BOT_TRADE_CHANCE) continue;
     const lot = await marketGetLot(env, bs.id, true);
     const other = await marketGetLot(env, match.id, true);
     if (!lot || !other || lot.status !== 'active' || other.status !== 'active') continue;
@@ -2190,7 +2216,8 @@ async function ensureAccount(env, from, chatId) {
     }
     await env.WITHDRAWALS.delete(`tg_user:${chatId}`);
   }
-  const base = from.username || `user_${chatId}`;
+  const rawBase = from.username || `user_${chatId}`;
+  const base = String(rawBase).replace(/[^a-zA-Z0-9_]/g, '').slice(0, 28) || `user_${chatId}`;
   let login;
   do { login = `${base}${Math.floor(1000 + Math.random() * 9000)}`; } while (await env.WITHDRAWALS.get(`user:${login.toLowerCase()}`));
   const password = [...crypto.getRandomValues(new Uint8Array(8))].map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
@@ -2546,6 +2573,7 @@ async function processServerRequest(env, id, approve) {
   const user = JSON.parse(userRaw);
   if (approve) {
     const model = SERVER_CATALOG[r.modelId];
+    if (!model) return { error: 'Модель не найдена в каталоге' };
     if ((Number(user.balance) || 0) < r.price) return { error: `Недостаточно средств: баланс ${user.balance || 0} ₽, цена ${r.price} ₽` };
     user.balance = Math.round((user.balance - r.price) * 100) / 100;
     user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: r.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
@@ -2561,9 +2589,12 @@ async function processServerRequest(env, id, approve) {
 }
 
 async function listByPrefix(env, prefix) {
-  const list = await env.WITHDRAWALS.list({ prefix });
-  const items = [];
-  for (const k of list.keys) { const raw = await env.WITHDRAWALS.get(k.name); if (raw) items.push(JSON.parse(raw)); }
+  const items = []; let cursor;
+  do {
+    const list = await env.WITHDRAWALS.list({ prefix, cursor });
+    for (const k of list.keys) { const raw = await env.WITHDRAWALS.get(k.name); if (raw) { try { items.push(JSON.parse(raw)); } catch (e) {} } }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor);
   return items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
