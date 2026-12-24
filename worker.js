@@ -38,31 +38,8 @@ const TRANSFER_LOCK_TTL_MS = 15000;
 const TRANSFER_IDEM_TTL_S = 60 * 60 * 24 * 7;
 const TRANSFER_AUDIT_TTL_S = 60 * 60 * 24 * 90;
 
-const CONTEST = {
-  id: 'contest_2026_dec',
-  title: 'Сарафанное радио',
-  startAt: Date.parse('2026-12-15T00:00:00Z'),
-  endAt:   Date.parse('2026-12-25T23:59:59Z'),
-  pointsPerRef: 1,
-  pointsPerDeposit: 5,
-  prizes: [
-    { place: 1, title: 'Titan', modelId: 'titan' },
-    { place: 2, title: 'Ultra', modelId: 'ultra' },
-    { place: 3, title: 'Business', modelId: 'business' },
-    { place: 4, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 5, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 6, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 7, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 8, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 9, title: '1500 ₽ на баланс', amount: 1500 },
-    { place: 10, title: '1500 ₽ на баланс', amount: 1500 },
-  ],
-};
-
 const CACHE_USERS_KEY = 'cache:users';
 const CACHE_USERS_TTL = 15 * 60 * 1000;
-const CACHE_LEADERBOARD_KEY = 'cache:leaderboard';
-const CACHE_LEADERBOARD_TTL = 30 * 60 * 1000;
 
 // ── БИРЖА ──
 const MARKET_PAY_MS = 10 * 60 * 1000;
@@ -871,42 +848,6 @@ export default {
         return json({ ok: true, amount, balance: user.balance });
       }
 
-      // ── КОНКУРС ──
-      if (path === '/api/contest/leaderboard' && request.method === 'GET') {
-        let ranked = null;
-        const cachedRaw = await env.WITHDRAWALS.get(CACHE_LEADERBOARD_KEY);
-        if (cachedRaw) {
-          try { const c = JSON.parse(cachedRaw); if (Date.now() - c.ts < CACHE_LEADERBOARD_TTL) ranked = c.ranked; } catch (e) {}
-        }
-        if (!ranked) {
-          ranked = await buildLeaderboard(env);
-          await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked }));
-        }
-        const top = await Promise.all(ranked.slice(0, 10).map(async e => {
-          if (!e.isReal || !e.username) return e;
-          try {
-            const raw = await env.WITHDRAWALS.get(`user:${String(e.username).toLowerCase()}`);
-            if (!raw) return e;
-            const u = JSON.parse(raw);
-            return { ...e, badge: String(u.badge || ''), verified: !!u.verified };
-          } catch (err) { return e; }
-        }));
-        let me = null;
-        const token = getToken(request);
-        if (token) {
-          const sRaw = await env.WITHDRAWALS.get(`session:${token}`);
-          if (sRaw) {
-            const s = JSON.parse(sRaw);
-            const userRaw = await env.WITHDRAWALS.get(`user:${s.username.toLowerCase()}`);
-            if (userRaw) {
-              const u = JSON.parse(userRaw);
-              me = ranked.find(e => e.username && e.username.toLowerCase() === u.username.toLowerCase()) || null;
-            }
-          }
-        }
-        return json({ ok: true, contest: { id: CONTEST.id, title: CONTEST.title, startAt: CONTEST.startAt, endAt: CONTEST.endAt, pointsPerRef: CONTEST.pointsPerRef, pointsPerDeposit: CONTEST.pointsPerDeposit, prizes: CONTEST.prizes }, users: top, me });
-      }
-
       // ── АДМИНКА ──
       if (path === '/api/admin/login' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
@@ -983,7 +924,7 @@ export default {
 
       if (path === '/api/admin/user' && request.method === 'POST') {
         const body = await request.json().catch(() => ({}));
-        const { username, password, balance, id, displayName, refs, points, topPlace, verified, badge, create } = body;
+        const { username, password, balance, id, displayName, refs, verified, badge, create } = body;
         if (!username) return json({ error: 'Введите логин' }, 400);
         const login = String(username).trim().toLowerCase();
         if (!/^[a-z0-9_]{3,32}$/.test(login)) return json({ error: 'Логин: 3–32 символа, a-z, 0-9, _' }, 400);
@@ -998,8 +939,6 @@ export default {
           if (password) user.password = String(password);
           if (balance !== undefined) user.balance = Number(balance);
           if (displayName !== undefined) user.displayName = String(displayName).slice(0, 30);
-          if (points !== undefined) user.contestPoints = Number(points) || 0;
-          if (topPlace !== undefined) user.topPlace = Number(topPlace) || 0;
           if (refs !== undefined) user.referralCount = Math.max(0, Number(refs) || 0);
           if (verified !== undefined) { user.verified = !!verified; user.verifiedAt = verified ? Date.now() : null; }
           if (badge !== undefined) user.badge = String(badge || '').trim().slice(0, 30);
@@ -1025,8 +964,6 @@ export default {
             balance: Number(balance) || 0, transactions: [], servers: [],
             createdAt: Date.now(),
             displayName: displayName ? String(displayName).slice(0, 30) : '',
-            contestPoints: Number(points) || 0,
-            topPlace: Number(topPlace) || 0,
             referralCount: Math.max(0, Number(refs) || 0),
             refCode,
             verified: !!verified,
@@ -1072,19 +1009,6 @@ export default {
           } catch (e) {}
         }
         await env.WITHDRAWALS.delete(userKey);
-        await invalidateUsersCache(env);
-        return json({ ok: true });
-      }
-
-      if (path === '/api/admin/user/top-place' && request.method === 'POST') {
-        const { username, place } = await request.json();
-        if (!username) return json({ error: 'Неверный логин' }, 400);
-        const userKey = `user:${username.toLowerCase()}`;
-        const raw = await env.WITHDRAWALS.get(userKey);
-        if (!raw) return json({ error: 'Пользователь не найден' }, 404);
-        const user = JSON.parse(raw);
-        user.topPlace = Math.max(0, Number(place) || 0);
-        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
         await invalidateUsersCache(env);
         return json({ ok: true });
       }
@@ -1234,86 +1158,6 @@ export default {
         }
         await invalidateUsersCache(env);
         return json({ ok: true, total: users.length, updated });
-      }
-
-      if (path === '/api/admin/contest/fake/list' && request.method === 'GET') {
-        const raw = await env.WITHDRAWALS.get('contest_fake');
-        return json({ ok: true, items: raw ? JSON.parse(raw) : [] });
-      }
-
-      if (path === '/api/admin/contest/fake/save' && request.method === 'POST') {
-        const { id, name, refs, points, topPlace } = await request.json();
-        if (!name) return json({ error: 'Введите имя' }, 400);
-        const raw = await env.WITHDRAWALS.get('contest_fake');
-        let list = raw ? JSON.parse(raw) : [];
-        const item = { id: id || 'fake_' + Date.now(), name: String(name).slice(0, 40), refs: Math.max(0, Number(refs) || 0), points: points !== undefined ? Math.max(0, Number(points) || 0) : Math.max(0, Number(refs) || 0), topPlace: Math.max(0, Number(topPlace) || 0), createdAt: Date.now(), updatedAt: Date.now() };
-        const idx = list.findIndex(x => x.id === item.id);
-        if (idx !== -1) { item.createdAt = list[idx].createdAt || item.createdAt; list[idx] = item; } else list.push(item);
-        await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
-        await invalidateUsersCache(env);
-        return json({ ok: true, item });
-      }
-
-      if (path === '/api/admin/contest/fake/delete' && request.method === 'POST') {
-        const { id } = await request.json();
-        const raw = await env.WITHDRAWALS.get('contest_fake');
-        let list = raw ? JSON.parse(raw) : [];
-        list = list.filter(x => x.id !== id);
-        await env.WITHDRAWALS.put('contest_fake', JSON.stringify(list));
-        await invalidateUsersCache(env);
-        return json({ ok: true });
-      }
-
-      if (path === '/api/admin/contest/finish' && request.method === 'POST') {
-        const realUsers = await listByPrefix(env, 'user:');
-        const fakeRaw = await env.WITHDRAWALS.get('contest_fake');
-        const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-        const entries = [];
-        for (const u of realUsers) if (u && u.username) entries.push({ username: u.username, name: userDisplayName(u), points: Number(u.contestPoints) || 0, refs: Number(u.referralCount) || 0, topPlace: Number(u.topPlace) || 0, isReal: true });
-        for (const f of fake) entries.push({ username: f.name, name: f.name, points: Number(f.points) || 0, refs: Number(f.refs) || 0, topPlace: Number(f.topPlace) || 0, createdAt: Number(f.createdAt) || 0, isReal: false });
-        const ranked = assignPlaces(entries);
-        const winners = [];
-        for (let i = 0; i < Math.min(ranked.length, CONTEST.prizes.length); i++) {
-          const e = ranked[i]; const prize = CONTEST.prizes[i];
-          if (!e.isReal) { winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points, fake: true }); continue; }
-          if (prize.amount) await creditUser(env, e.username, prize.amount, `Приз конкурса «${CONTEST.title}» — ${i + 1} место`);
-          else if (prize.modelId) {
-            const model = SERVER_CATALOG[prize.modelId];
-            const userKey = `user:${e.username.toLowerCase()}`;
-            const userRaw = await env.WITHDRAWALS.get(userKey);
-            if (userRaw && model) {
-              const user = JSON.parse(userRaw);
-              user.servers = [...(user.servers || []), { id: `srv_${crypto.randomUUID()}`, modelId: model.id, name: model.name, specs: model.specs, price: model.price, dailyIncome: model.dailyIncome, status: 'rented', statusText: 'Арендован', createdAt: Date.now() }];
-              await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-              if (user.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text: `${pe('ok')} <b>Поздравляем!</b> Вы заняли ${i + 1} место в конкурсе «${esc(CONTEST.title)}» и получаете сервер <b>${esc(model.name)}</b>.` });
-            }
-          }
-          winners.push({ place: i + 1, username: e.username, prize: prize.title, points: e.points });
-        }
-        await env.WITHDRAWALS.put(`contest_result:${CONTEST.id}`, JSON.stringify({ finishedAt: Date.now(), winners }));
-        await invalidateUsersCache(env);
-        return json({ ok: true, winners });
-      }
-
-      if (path === '/api/admin/top/add' && request.method === 'POST') {
-        const { name, serversCount, referralsCount, totalEarned } = await request.json();
-        const raw = await env.WITHDRAWALS.get('site_top_list');
-        let list = raw ? JSON.parse(raw) : [];
-        const existingIdx = list.findIndex(u => u.name.toLowerCase() === name.toLowerCase());
-        const newUser = { id: 'top_' + Date.now(), name, serversCount: Number(serversCount) || 0, referralsCount: Number(referralsCount) || 0, totalEarned: Number(totalEarned) || 0 };
-        if (existingIdx !== -1) list[existingIdx] = { ...list[existingIdx], ...newUser }; else list.push(newUser);
-        list.sort((a, b) => b.totalEarned - a.totalEarned);
-        await env.WITHDRAWALS.put('site_top_list', JSON.stringify(list));
-        return json({ ok: true });
-      }
-
-      if (path === '/api/admin/top/delete' && request.method === 'POST') {
-        const { name } = await request.json();
-        const raw = await env.WITHDRAWALS.get('site_top_list');
-        let list = raw ? JSON.parse(raw) : [];
-        list = list.filter(u => u.name.toLowerCase() !== name.toLowerCase());
-        await env.WITHDRAWALS.put('site_top_list', JSON.stringify(list));
-        return json({ ok: true });
       }
 
       if (path === '/api/admin/promo/create' && request.method === 'POST') {
@@ -1979,7 +1823,6 @@ async function getCachedUsers(env, force = false) {
 }
 async function invalidateUsersCache(env) {
   await env.WITHDRAWALS.delete(CACHE_USERS_KEY);
-  await env.WITHDRAWALS.delete(CACHE_LEADERBOARD_KEY);
 }
 
 /* ═══ WALLET ADDRESS (SQR + 8) ═══ */
@@ -2006,53 +1849,6 @@ async function ensureWalletAddress(env, user, userKey) {
   return addr;
 }
 
-function assignPlaces(entries) {
-  const total = entries.length;
-  const used = new Set();
-  const placed = new Array(total).fill(null);
-  const manual = entries.filter(e => Number(e.topPlace) > 0).sort((a, b) => (Number(a.topPlace) - Number(b.topPlace)) || ((b.points || 0) - (a.points || 0)));
-  for (const e of manual) {
-    let p = Math.floor(Number(e.topPlace));
-    if (p < 1) p = 1; if (p > total) p = total;
-    if (used.has(p)) {
-      let found = 0;
-      for (let d = 1; d <= total; d++) {
-        if (p - d >= 1 && !used.has(p - d)) { found = p - d; break; }
-        if (p + d <= total && !used.has(p + d)) { found = p + d; break; }
-      }
-      if (!found) continue;
-      p = found;
-    }
-    used.add(p); placed[p - 1] = e;
-  }
-  const rest = entries.filter(e => !(Number(e.topPlace) > 0)).sort((a, b) => {
-    if ((b.points || 0) !== (a.points || 0)) return (b.points || 0) - (a.points || 0);
-    if ((b.refs || 0) !== (a.refs || 0)) return (b.refs || 0) - (a.refs || 0);
-    if ((b.createdAt || 0) !== (a.createdAt || 0)) return (b.createdAt || 0) - (a.createdAt || 0);
-    return String(a.name || '').localeCompare(String(b.name || ''));
-  });
-  let ri = 0;
-  for (let i = 0; i < total; i++) if (!placed[i]) placed[i] = rest[ri++] || null;
-  placed.forEach((e, i) => { if (e) e.place = i + 1; });
-  return placed.filter(Boolean);
-}
-
-async function buildLeaderboard(env) {
-  const realUsers = await getCachedUsers(env);
-  const now = Date.now();
-  const fakeRaw = (now >= CONTEST.endAt) ? null : await env.WITHDRAWALS.get('contest_fake');
-  const fake = fakeRaw ? JSON.parse(fakeRaw) : [];
-  const entries = [];
-  for (const u of realUsers) {
-    if (!u || !u.username) continue;
-    entries.push({ id: u.id || u.username, name: userDisplayName(u), points: Number(u.contestPoints) || 0, refs: Number(u.referralCount) || 0, topPlace: Number(u.topPlace) || 0, isReal: true, username: u.username, badge: String(u.badge || ''), verified: !!u.verified });
-  }
-  for (const f of fake) {
-    entries.push({ id: f.id, name: f.name, points: Number(f.points) || 0, refs: Number(f.refs) || 0, topPlace: Number(f.topPlace) || 0, createdAt: Number(f.createdAt) || 0, isReal: false, username: f.name, badge: String(f.badge || ''), verified: !!f.verified });
-  }
-  return assignPlaces(entries);
-}
-
 async function creditUser(env, username, amount, title, silent = false) {
   const userKey = `user:${username.toLowerCase()}`;
   const userRaw = await env.WITHDRAWALS.get(userKey);
@@ -2065,35 +1861,7 @@ async function creditUser(env, username, amount, title, silent = false) {
   if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
   await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
   if (!silent) await notifyBalance(env, user, Number(amount), Number(amount) > 0 ? 'Пополнение' : 'Списание', title);
-  if (Number(amount) > 0) {
-    const refCode = user.referredBy;
-    if (refCode && !user.depositBonusGiven) {
-      const ownerUsername = await env.WITHDRAWALS.get(`refcode:${refCode}`);
-      if (ownerUsername && ownerUsername.toLowerCase() !== user.username.toLowerCase()) {
-        user.depositBonusGiven = true;
-        await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-        await bumpContestScore(env, ownerUsername, CONTEST.pointsPerDeposit);
-        const ownerRaw = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
-        if (ownerRaw) {
-          const owner = JSON.parse(ownerRaw);
-          if (owner.telegramChatId) {
-            await sendSafe(env, 'sendMessage', { chat_id: owner.telegramChatId, parse_mode: 'HTML', text: `${emoji('5280908091410389246', '🤑')}<b>Ваш реферал сделал депозит.</b> ${emoji('5201691993775818138', '🛫')}<b>Пополнение вам: ${CONTEST.pointsPerDeposit} баллов.</b>` });
-          }
-        }
-      }
-    }
-  }
   return true;
-}
-
-async function bumpContestScore(env, username, delta) {
-  const userKey = `user:${String(username).toLowerCase()}`;
-  const raw = await env.WITHDRAWALS.get(userKey);
-  if (!raw) return;
-  const user = JSON.parse(raw);
-  user.contestPoints = Math.round(((Number(user.contestPoints) || 0) + delta) * 100) / 100;
-  await env.WITHDRAWALS.put(userKey, JSON.stringify(user));
-  await invalidateUsersCache(env);
 }
 
 async function notifyBalance(env, user, delta, title, source = title) {
@@ -2226,7 +1994,7 @@ async function ensureAccount(env, from, chatId) {
   const user = {
     id: Date.now(), username: login, password, balance: 0, transactions: [], servers: [],
     telegramChatId: chatId, telegramUsername: from.username || '', telegramFirstName: from.first_name || '',
-    createdAt: Date.now(), refCode, contestPoints: 0, topPlace: 0, referralCount: 0,
+    createdAt: Date.now(), refCode, referralCount: 0,
     verified: false, verifiedAt: null, badge: '', displayName: '',
   };
   await ensureWalletAddress(env, user, `user:${login.toLowerCase()}`);
@@ -2249,7 +2017,6 @@ async function handleStart(env, msg) {
       user.referredBy = refCode; user.referredByUsername = ownerUsername; user.referredAt = Date.now();
       await env.WITHDRAWALS.put(`user:${user.username.toLowerCase()}`, JSON.stringify(user));
       await creditUser(env, ownerUsername, REFERRAL_BONUS, 'Реферальный бонус', true);
-      await bumpContestScore(env, ownerUsername, CONTEST.pointsPerRef);
       const ownerRaw0 = await env.WITHDRAWALS.get(`user:${ownerUsername.toLowerCase()}`);
       if (ownerRaw0) { const owner0 = JSON.parse(ownerRaw0); owner0.referralCount = (Number(owner0.referralCount) || 0) + 1; await env.WITHDRAWALS.put(`user:${ownerUsername.toLowerCase()}`, JSON.stringify(owner0)); }
       await invalidateUsersCache(env);
@@ -2512,12 +2279,10 @@ async function handleUpdate(env, update) {
     const existingRef = await env.WITHDRAWALS.get(`refcode:${refCode}`);
     if (!existingRef) await env.WITHDRAWALS.put(`refcode:${refCode}`, user.username);
     const refs = Number(user.referralCount) || 0;
-    const points = Number(user.contestPoints) || 0;
-    const place = await getContestPlace(env, user);
     const refLink = `https://t.me/serverinvestapp?start=ref_${refCode}`;
     return sendSafe(env, 'sendMessage', {
       chat_id: chatId, parse_mode: 'HTML',
-      text: `${emoji('5976406997648548203', '🎁')}<b>GIFTS FROM SERVER INVEST </b>\n\n${emoji('5944970130554359187', '👥')}<b>Referral: ${refs}</b>\n${emoji('5874948844935974490', '⭐️')}<b>Points: ${points}</b>\n\n${emoji('5846008814129649022', '👥')}<b>Place in the top: ${place}</b>\n\n${emoji('5879585266426973039', '🔗')}<b>Ваша реферальная ссылка:</b>\n<code>${esc(refLink)}</code>`,
+      text: `${emoji('5976406997648548203', '🎁')}<b>GIFTS FROM SERVER INVEST </b>\n\n${emoji('5944970130554359187', '👥')}<b>Referral: ${refs}</b>\n\n${emoji('5879585266426973039', '🔗')}<b>Ваша реферальная ссылка:</b>\n<code>${esc(refLink)}</code>`,
       reply_markup: { inline_keyboard: [[{ text: '📋 Скопировать ссылку', copy_text: { text: refLink }, style: 'primary' }]] }
     });
   }
@@ -2534,21 +2299,12 @@ async function handleUpdate(env, update) {
   }
 }
 
-async function getContestPlace(env, user) {
-  let ranked = null;
-  const cachedRaw = await env.WITHDRAWALS.get(CACHE_LEADERBOARD_KEY);
-  if (cachedRaw) { try { const c = JSON.parse(cachedRaw); if (Date.now() - c.ts < CACHE_LEADERBOARD_TTL) ranked = c.ranked; } catch (e) {} }
-  if (!ranked) { ranked = await buildLeaderboard(env); await env.WITHDRAWALS.put(CACHE_LEADERBOARD_KEY, JSON.stringify({ ts: Date.now(), ranked })); }
-  const idx = ranked.findIndex(e => e.isReal && e.username.toLowerCase() === user.username.toLowerCase());
-  return idx === -1 ? '—' : ranked[idx].place;
-}
-
 // ── Уведомления админу ──
 const PE = {
   user: ['5879770735999717115', '👤'], ok: ['5312326644764018054', '✅'], money: ['5811989245761426317', '💰'],
   server: ['5931415565955503486', '🖥'], in: ['5877307202888273539', '📥'], sum: ['5931409969613116639', '🛡'],
   key: ['6005570495603282482', '🔑'], date: ['5987929428536075624', '📅'], globe: ['5879585266426973039', '🌐'],
-  users: ['5879770735999717115', '👥'], trophy: ['5197288647275071607', '🏆'],
+  users: ['5879770735999717115', '👥'],
   income: ['5987880246865565644', '📈'], gift: ['5985472565508838112', '🎁'], rocket: ['5201691993775818138', '🚀'],
   link: ['5879585266426973039', '🔗'], card: ['5944970130554359187', '💳'], lock: ['5879895758202735862', '🔒'],
   no: ['', '❌'], out: ['', '📤'], deny: ['', '⛔'], info: ['', 'ℹ️'],
