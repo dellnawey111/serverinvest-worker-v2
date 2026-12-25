@@ -353,23 +353,7 @@ export default {
       }
 
       if (path === '/api/servers/request' && request.method === 'POST') {
-        const token = getToken(request);
-        if (!token) return json({ error: 'No token' }, 401);
-        const sessionRaw = await env.WITHDRAWALS.get(`session:${token}`);
-        if (!sessionRaw) return json({ error: 'Invalid session' }, 401);
-        const session = JSON.parse(sessionRaw);
-        const { modelId, username, comment } = await request.json();
-        const model = SERVER_CATALOG[modelId];
-        if (!model) return json({ error: 'Модель не найдена' }, 400);
-        const requestId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        await env.WITHDRAWALS.put(`serverrequest:${requestId}`, JSON.stringify({
-          id: requestId, modelId: model.id, modelName: model.name, specs: model.specs, price: model.price,
-          username, userId: session.userId, clientUsername: session.username,
-          comment: comment || '', status: 'pending', createdAt: Date.now(),
-        }), { expirationTtl: 60 * 60 * 24 * 30 });
-        await notifyAdmin(env, `${pe('server')} <b>Новая заявка на сервер</b>\n\n${pe('user')} ${tgName(username)} (<code>${esc(session.username)}</code>)\n${pe('server')} ${model.name} · ${model.specs}\n${pe('sum')} Цена: <b>${model.price} ₽</b>`,
-          [[{ text: '✅ Одобрить', callback_data: `sr_ok:${requestId}` }, { text: '❌ Отклонить', callback_data: `sr_no:${requestId}` }]]);
-        return json({ ok: true, requestId });
+        return json({ error: 'Серверы теперь покупаются только на бирже' }, 410);
       }
 
       // ── P2P ПЕРЕВОДЫ ──
@@ -1330,8 +1314,36 @@ export default {
     ctx.waitUntil(processQueue(env, { maxMs: 25000 }));
     ctx.waitUntil(marketSpawnBots(env));
     ctx.waitUntil(marketBotTrade(env));
+    ctx.waitUntil(cleanupContestLegacy(env).catch(e => console.log('contest cleanup', e && e.message)));
   }
 };
+
+
+// ── Разовая авто-очистка данных завершённого конкурса (после выполнения сама себя отключает) ──
+async function cleanupContestLegacy(env) {
+  const STATE_KEY = 'migration:contest_cleanup';
+  const st = JSON.parse((await env.WITHDRAWALS.get(STATE_KEY)) || '{}');
+  if (st.done) return;
+  if (!st.started) {                                   // 1) служебные ключи конкурса
+    for (const k of ['contest_fake', 'site_top_list', 'cache:leaderboard']) await env.WITHDRAWALS.delete(k);
+    const l = await env.WITHDRAWALS.list({ prefix: 'contest_result:' });
+    for (const k of l.keys.slice(0, 20)) await env.WITHDRAWALS.delete(k.name);
+    st.started = true;
+  }
+  // 2) у пользователей убираем contestPoints / topPlace (пачками, чтобы не упереться в лимит подзапросов)
+  const BATCH = 20;
+  const page = await env.WITHDRAWALS.list({ prefix: 'user:', limit: BATCH, cursor: st.cursor || undefined });
+  for (const k of page.keys) {
+    const raw = await env.WITHDRAWALS.get(k.name); if (!raw) continue;
+    let u; try { u = JSON.parse(raw); } catch (e) { continue; }
+    if (!u || typeof u !== 'object' || !('contestPoints' in u || 'topPlace' in u)) continue;
+    delete u.contestPoints; delete u.topPlace;
+    await env.WITHDRAWALS.put(k.name, JSON.stringify(u));
+  }
+  if (page.list_complete) { st.done = true; delete st.cursor; await invalidateUsersCache(env); }
+  else st.cursor = page.cursor;
+  await env.WITHDRAWALS.put(STATE_KEY, JSON.stringify(st));
+}
 
 // ── БИРЖА: утилиты ──
 async function jsonBody(request) {
