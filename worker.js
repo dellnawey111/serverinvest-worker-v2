@@ -44,7 +44,7 @@ const CACHE_USERS_TTL = 15 * 60 * 1000;
 // ── БИРЖА ──
 const MARKET_PAY_MS = 10 * 60 * 1000;
 const MARKET_PAY_OPTIONS_MS = [10 * 60 * 1000, 30 * 60 * 1000];
-const MARKET_FEE = 0.08;
+const MARKET_FEE = 0.018;                  // комиссия биржи с продавца (1,8%)
 const MARKET_MIN_PRICE = 100;
 const MARKET_MAX_PRICE = 5000000;
 const MARKET_MAX_ACTIVE = 10;
@@ -1532,7 +1532,7 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   ]);
   await invalidateUsersCache(env);
   await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: false });
-  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
+  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 1,8%)`);
   await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   return { ok: true };
 }
@@ -1549,7 +1549,7 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
     : (seller.servers || []).findIndex(x => x.modelId === lot.modelId && !x.locked);
   if (srvIdx < 0) return { ok: false, error: `Нет свободного сервера ${lot.modelName}` };
 
-  // ЛОТ БОТА (бот покупает) → пользователю полная цена, 8% в статистику
+  // ЛОТ БОТА (бот покупает) → пользователю полная цена, комиссия 1,8% идёт в статистику
   if (lot.bot) {
     const [srv] = seller.servers.splice(srvIdx, 1);
     delete srv.locked;
@@ -1595,7 +1595,7 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   await invalidateUsersCache(env);
   await bumpMarketStats(env, { price: lot.price, buyerIsBot: false, sellerIsBot: false });
   await marketNotify(env, requester, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
-  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 8%)`);
+  await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 1,8%)`);
   return { ok: true };
 }
 
