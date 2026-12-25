@@ -1,8 +1,9 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.31: 3 реальных агента, анонимные имена на бирже,
-//        верификация видна, бейджи/сделки/агент скрыты,
-//        чистка старых бот-лотов.
+// v3.32: агенты imgoin, tg_576016_pal, user_84305140619586;
+//        комиссия одним put в конце agentTick;
+//        cleanupContestLegacy не крутится в scheduled;
+//        анонимные имена, верификация видна, бейджи скрыты.
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -102,7 +103,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.31', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.32', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -1305,11 +1306,11 @@ export default {
     if (hours === 21 && minutes < 5) ctx.waitUntil(accrueDailyIncome(env));
     ctx.waitUntil(processQueue(env, { maxMs: 25000 }));
     ctx.waitUntil(agentTick(env));
-    ctx.waitUntil(cleanupContestLegacy(env).catch(e => console.log('contest cleanup', e && e.message)));
+    // cleanupContestLegacy больше не вызываем: он одноразовый и перетирал user:* параллельно с agentTick
   }
 };
 
-// ── Разовые чистки конкурса ──
+// ── Разовые чистки конкурса (оставлена на случай ручного вызова) ──
 async function cleanupContestLegacy(env) {
   const STATE_KEY = 'migration:contest_cleanup';
   const st = JSON.parse((await env.WITHDRAWALS.get(STATE_KEY)) || '{}');
@@ -1356,7 +1357,7 @@ async function creditFee(env, amount) {
   const u = feeUsername(env);
   if (!u || !(amount > 0)) return;
   const raw = await env.WITHDRAWALS.get(`user:${u}`);
-  if (!raw) return;
+  if (!raw) { console.error('creditFee: fee user not found:', u); return; }
   try {
     const user = JSON.parse(raw);
     user.balance = r2((Number(user.balance) || 0) + amount);
@@ -1364,7 +1365,7 @@ async function creditFee(env, amount) {
     user.transactions.push({ title: 'Комиссия биржи', amount: r2(amount), positive: true, ts: Date.now(), date: new Date().toLocaleString('ru-RU') });
     if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
     await env.WITHDRAWALS.put(`user:${u}`, JSON.stringify(user));
-  } catch (e) {}
+  } catch (e) { console.error('creditFee fail:', u, e.message); }
 }
 
 async function marketAuth(request, env) {
@@ -1411,7 +1412,6 @@ async function marketListMeta(env) {
   return out;
 }
 async function marketLotView(env, lot, cache) {
-  // Старые бот-лоты не отдаём в ленту.
   if (lot.bot) return null;
 
   let o = cache[lot.owner];
@@ -1509,7 +1509,7 @@ async function bumpMarketStats(env, { price, agentInvolved = false }) {
   await apply(MARKET_STATS_KEY, false);
   const msk = new Date(Date.now() + 3 * 3600 * 1000);
   await apply(MARKET_STATS_DAILY_PREFIX + msk.toISOString().slice(0, 10), true);
-  await creditFee(env, fee);
+  // creditFee вызывается в конце agentTick одним put, чтобы не терять комиссию при гонках KV
 }
 
 /* ═══ ПОКУПКА У ПОЛЬЗОВАТЕЛЯ/АГЕНТА ═══ */
@@ -1551,6 +1551,7 @@ async function marketCompleteBuyOffer(env, lot, buyerName, via) {
   ]);
   await invalidateUsersCache(env);
   await bumpMarketStats(env, { price: lot.price, agentInvolved: !!lot.agent });
+  await creditFee(env, r2(lot.price * MARKET_FEE));
   await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${lot.price.toLocaleString('ru-RU')} ₽`);
   await marketNotify(env, buyer, `${pe('server')} <b>Сервер куплен на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   return { ok: true };
@@ -1593,6 +1594,7 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
   ]);
   await invalidateUsersCache(env);
   await bumpMarketStats(env, { price: lot.price, agentInvolved: !!lot.agent || !!requester.agent });
+  await creditFee(env, r2(lot.price * MARKET_FEE));
   await marketNotify(env, requester, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${lot.price.toLocaleString('ru-RU')} ₽`);
   await marketNotify(env, seller, `${pe('server')} <b>Сервер продан на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${net.toLocaleString('ru-RU')} ₽ (после комиссии 1,8%)`);
   return { ok: true };
@@ -1688,6 +1690,7 @@ async function agentTick(env) {
   const isAgent = name => agentsNames.includes(String(name).toLowerCase());
 
   let trades = 0;
+  let tickFee = 0;
 
   const metas = await marketListMeta(env);
   const activeLots = metas.filter(x => !x.bot && x.s === 'active');
@@ -1806,6 +1809,7 @@ async function agentTick(env) {
       await saveAgent(env, buyerAgent);
       await invalidateUsersCache(env);
       await bumpMarketStats(env, { price, agentInvolved: true });
+      tickFee = r2(tickFee + fee);
       await marketNotify(env, seller, `${pe('server')} <b>Ваш сервер купили на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${sellerNet.toLocaleString('ru-RU')} ₽`);
       trades++;
     }
@@ -1854,6 +1858,7 @@ async function agentTick(env) {
     await saveAgent(env, sellerAgent);
     await invalidateUsersCache(env);
     await bumpMarketStats(env, { price, agentInvolved: true });
+    tickFee = r2(tickFee + r2(price * MARKET_FEE));
     await marketNotify(env, buyer, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${price.toLocaleString('ru-RU')} ₽`);
     trades++;
   }
@@ -1910,6 +1915,7 @@ async function agentTick(env) {
       await saveAgent(env, buyerAgent);
       await invalidateUsersCache(env);
       await bumpMarketStats(env, { price, agentInvolved: true });
+      tickFee = r2(tickFee + fee);
       await marketNotify(env, seller, `${pe('server')} <b>Ваш сервер купили на бирже</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — +${sellerNet.toLocaleString('ru-RU')} ₽`);
       trades++;
       continue;
@@ -1956,11 +1962,14 @@ async function agentTick(env) {
       await saveAgent(env, sellerAgent);
       await invalidateUsersCache(env);
       await bumpMarketStats(env, { price, agentInvolved: true });
+      tickFee = r2(tickFee + r2(price * MARKET_FEE));
       await marketNotify(env, buyer, `${pe('server')} <b>Ваша заявка исполнена</b>\n${pe('money')} <b>${esc(lot.modelName)}</b> — ${price.toLocaleString('ru-RU')} ₽`);
       trades++;
       continue;
     }
   }
+
+  if (tickFee > 0) await creditFee(env, tickFee);
 }
 
 // ── Telegram Stars ──
