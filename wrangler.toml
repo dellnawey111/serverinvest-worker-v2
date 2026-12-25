@@ -8,3 +8,8 @@ crons = ["*/5 * * * *"]
 [[kv_namespaces]]
 binding = "WITHDRAWALS"
 id = "01d9483f191a4d5db01ccb7bc8ab602f"
+
+[vars]
+BROADCAST_BATCH = "30"
+MM_USERNAME = "imgoin"
+FEE_USERNAME = "tg_157573_0ir"
