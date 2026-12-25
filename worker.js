@@ -1,10 +1,8 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.30: без виртуальных ботов. 3 реальных агента:
-//        imgoin, tg_576016_pal, newshit.
-//        Слот покупателя-агента, правило 5 минут,
-//        цены +1..+60% (покупка) / -30..+60% (продажа),
-//        модели до titan для агентов.
+// v3.31: 3 реальных агента, анонимные имена на бирже,
+//        верификация видна, бейджи/сделки/агент скрыты,
+//        чистка старых бот-лотов.
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -29,7 +27,6 @@ const STARS_MIN_RUB = 30;
 const USDT_RATE = 83;
 const MIN_WITHDRAW_RUB = 5 * USDT_RATE;
 
-// ── P2P-переводы ──
 const WALLET_PREFIX = 'SQR';
 const WALLET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const WALLET_LEN = 8;
@@ -43,7 +40,6 @@ const TRANSFER_AUDIT_TTL_S = 60 * 60 * 24 * 90;
 const CACHE_USERS_KEY = 'cache:users';
 const CACHE_USERS_TTL = 15 * 60 * 1000;
 
-// ── БИРЖА ──
 const MARKET_PAY_MS = 10 * 60 * 1000;
 const MARKET_PAY_OPTIONS_MS = [10 * 60 * 1000, 30 * 60 * 1000];
 const MARKET_FEE = 0.018;
@@ -68,6 +64,29 @@ const MARKET_STATS_DAILY_PREFIX = 'market_stats:day:';
 
 const r2 = n => Math.round(Number(n) * 100) / 100;
 
+/* ═══ Анонимные английские имена для биржи ═══ */
+const ALIAS_ADJ = [
+  'Kiddy','Lunar','Nova','Misty','Orbit','Pixel','Runic','Kite','Vortex','Echo','Frost','Aster',
+  'Lynx','Dune','Iris','Nimbus','Sable','Terra','Vega','Wisp','Zephyr','Kairo','Maze','Onyx',
+  'Pulse','Quartz','Silent','Swift','Brave','Clever','Cosmic','Golden','Silver','Crimson','Shadow',
+];
+const ALIAS_NOUN = [
+  'When','Mist','Sova','Juno','Vale','Dax','Lumi','Neko','Taro','Vex','Rift','Sora','Lisohd',
+  'Korvi','Tarn','Yuno','Bexa','Miro','Quill','Fenn','Rook','Kite','Star','Wolf','Fox','Bear',
+  'Hawk','Raven','Falcon','Otter','Tiger','Panda','Koala','Lynx','Puma','Cobra','Orca',
+];
+function randomAlias(seed = '') {
+  let h = 2166136261 >>> 0;
+  const s = String(seed || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const adj = ALIAS_ADJ[h % ALIAS_ADJ.length];
+  const noun = ALIAS_NOUN[(h >>> 8) % ALIAS_NOUN.length];
+  return `${adj} ${noun}`;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -83,7 +102,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.30', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.31', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -682,23 +701,28 @@ export default {
           const mode = url.searchParams.get('mode') === 'sell' ? 'sell' : 'buy';
           const model = url.searchParams.get('model');
           const now = Date.now();
-          const metas = (await marketListMeta(env)).filter(x => x.m === mode && (x.s === 'active' || (x.s === 'reserved' && (x.ru || 0) < now)) && (!model || model === 'all' || x.mid === model));
+          const metas = (await marketListMeta(env)).filter(x => !x.bot && x.m === mode && (x.s === 'active' || (x.s === 'reserved' && (x.ru || 0) < now)) && (!model || model === 'all' || x.mid === model));
           metas.sort((a, b) => mode === 'buy' ? a.p - b.p : b.p - a.p);
-          const lots = (await Promise.all(metas.slice(0, 60).map(x => marketGetLot(env, x.id)))).filter(l => l && l.status === 'active');
-          const views = await Promise.all(lots.map(async l => ({ ...(await marketLotView(env, l, cache)), mine: l.owner.toLowerCase() === me.toLowerCase() })));
+          const lots = (await Promise.all(metas.slice(0, 60).map(x => marketGetLot(env, x.id)))).filter(l => l && l.status === 'active' && !l.bot);
+          const views = (await Promise.all(lots.map(async l => {
+            const v = await marketLotView(env, l, cache);
+            if (!v) return null;
+            return { ...v, mine: l.owner.toLowerCase() === me.toLowerCase() };
+          }))).filter(Boolean);
           return json({ ok: true, lots: views });
         }
 
         if (path === '/api/market/my' && request.method === 'GET') {
           const lme = me.toLowerCase();
-          const metas = (await marketListMeta(env)).filter(x => String(x.o).toLowerCase() === lme || String(x.cp || '').toLowerCase() === lme);
+          const metas = (await marketListMeta(env)).filter(x => !x.bot && (String(x.o).toLowerCase() === lme || String(x.cp || '').toLowerCase() === lme));
           metas.sort((a, b) => (b.c || 0) - (a.c || 0));
           const lots = (await Promise.all(metas.slice(0, 100).map(x => marketGetLot(env, x.id)))).filter(Boolean);
-          const views = await Promise.all(lots.map(async l => {
+          const views = (await Promise.all(lots.map(async l => {
             const v = await marketLotView(env, l, cache);
+            if (!v) return null;
             const mineOwner = l.owner.toLowerCase() === lme;
             return { ...v, mode: mineOwner ? l.mode : (l.mode === 'buy' ? 'sell' : 'buy'), mine: mineOwner };
-          }));
+          }))).filter(Boolean);
           return json({ ok: true, lots: views });
         }
 
@@ -710,7 +734,7 @@ export default {
           const price = r2(body.price);
           if (!(price >= MARKET_MIN_PRICE) || price > MARKET_MAX_PRICE) return json({ error: `Цена от ${MARKET_MIN_PRICE} до ${MARKET_MAX_PRICE.toLocaleString('ru-RU')} ₽` }, 400);
           const metas = await marketListMeta(env);
-          if (metas.filter(x => String(x.o).toLowerCase() === me.toLowerCase() && (x.s === 'active' || x.s === 'reserved')).length >= MARKET_MAX_ACTIVE) return json({ error: `Не более ${MARKET_MAX_ACTIVE} активных объявлений` }, 400);
+          if (metas.filter(x => !x.bot && String(x.o).toLowerCase() === me.toLowerCase() && (x.s === 'active' || x.s === 'reserved')).length >= MARKET_MAX_ACTIVE) return json({ error: `Не более ${MARKET_MAX_ACTIVE} активных объявлений` }, 400);
           const id = `lot_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
           const lot = { id, mode, status: 'active', owner: me, price, createdAt: Date.now() };
           if (mode === 'buy') {
@@ -743,7 +767,7 @@ export default {
 
         if (path === '/api/market/buy') {
           const lot = await marketGetLot(env, body.lotId);
-          if (!lot || lot.mode !== 'buy' || lot.status !== 'active') return json({ error: 'Лот недоступен' }, 400);
+          if (!lot || lot.bot || lot.mode !== 'buy' || lot.status !== 'active') return json({ error: 'Лот недоступен' }, 400);
           if (lot.owner.toLowerCase() === me.toLowerCase()) return json({ error: 'Нельзя купить свой сервер' }, 400);
           if (body.method === 'crypto') {
             if (!env.CRYPTO_PAY_TOKEN) return json({ error: 'Crypto Pay не настроен' }, 500);
@@ -764,7 +788,7 @@ export default {
 
         if (path === '/api/market/sell') {
           const lot = await marketGetLot(env, body.lotId);
-          if (!lot || lot.mode !== 'sell' || lot.status !== 'active') return json({ error: 'Заявка недоступна' }, 400);
+          if (!lot || lot.bot || lot.mode !== 'sell' || lot.status !== 'active') return json({ error: 'Заявка недоступна' }, 400);
           if (lot.owner.toLowerCase() === me.toLowerCase()) return json({ error: 'Нельзя продать самому себе' }, 400);
           const r = await marketCompleteBuyRequest(env, lot, me, body.serverId);
           return r.ok ? json({ ok: true }) : json({ error: r.error }, 400);
@@ -1262,6 +1286,11 @@ export default {
         return json({ ok: true });
       }
 
+      if (path === '/api/admin/market/purge-bots' && request.method === 'POST') {
+        const r = await marketPurgeOldBots(env);
+        return json({ ok: true, ...r });
+      }
+
       return json({ error: 'Not found', path }, 404);
     } catch (err) {
       console.error('Handler error:', err.stack || err.message);
@@ -1357,7 +1386,7 @@ async function marketSaveLot(env, lot) {
   const opts = {
     metadata: {
       m: lot.mode, s: lot.status, o: lot.owner, mid: lot.modelId || '', p: lot.price, c: lot.createdAt,
-      ru: lot.reservedUntil || 0, cp: lot.counterparty || '', ag: lot.agent ? 1 : 0,
+      ru: lot.reservedUntil || 0, cp: lot.counterparty || '', bot: lot.bot ? 1 : 0,
     },
   };
   if (isClosed) opts.expirationTtl = LOT_CLOSED_TTL_S;
@@ -1381,28 +1410,63 @@ async function marketListMeta(env) {
   } while (cursor);
   return out;
 }
-function agentAlias(name) {
-  const clean = String(name || '');
-  return clean.length > 3 ? clean.slice(0, 3) + '***' + clean.slice(-2) : clean;
-}
 async function marketLotView(env, lot, cache) {
+  // Старые бот-лоты не отдаём в ленту.
+  if (lot.bot) return null;
+
   let o = cache[lot.owner];
   if (o === undefined) {
     const raw = await env.WITHDRAWALS.get(`user:${lot.owner.toLowerCase()}`);
     o = cache[lot.owner] = raw ? JSON.parse(raw) : null;
   }
+
   return {
     id: lot.id, mode: lot.mode, status: lot.status, modelId: lot.modelId, modelName: lot.modelName, specs: lot.specs,
     dailyIncome: lot.dailyIncome, price: lot.price, createdAt: lot.createdAt, soldAt: lot.soldAt || null,
-    seller: agentAlias(lot.owner), sellerVerified: !!o?.verified, sellerBadge: o?.badge || '',
-    sellerDeals: o?.marketDeals || 0,
+    seller: randomAlias(lot.id || lot.owner || ''),
+    sellerVerified: !!o?.verified,
+    sellerBadge: '',
+    sellerDeals: 0,
     methods: lot.mode === 'buy' ? ['balance', 'crypto'] : ['balance'],
     payMinutes: Math.round((lot.payMs || MARKET_PAY_MS) / 60000),
-    agent: !!lot.agent,
+    agent: false,
   };
 }
 async function marketNotify(env, user, text) {
   if (user?.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
+}
+
+/* ═══ Чистка старых бот-лотов ═══ */
+async function marketPurgeOldBots(env) {
+  let removedKeys = 0;
+  let cancelled = 0;
+
+  let cursor;
+  do {
+    const list = await env.WITHDRAWALS.list({ prefix: 'market:lot:bot_', cursor });
+    for (const k of list.keys) {
+      await env.WITHDRAWALS.delete(k.name);
+      removedKeys++;
+    }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor);
+
+  const metas = await marketListMeta(env);
+  for (const m of metas) {
+    if (!m.bot) continue;
+    const lot = await marketGetLot(env, m.id, true);
+    if (!lot) continue;
+    if (lot.status === 'active' || lot.status === 'reserved') {
+      lot.status = 'cancelled';
+      lot.cancelledAt = Date.now();
+      lot.cancelReason = 'bot_purge';
+      await marketSaveLot(env, lot);
+      cancelled++;
+    }
+  }
+
+  if (removedKeys || cancelled) await invalidateUsersCache(env);
+  return { removedKeys, cancelled };
 }
 
 /* ═══ СТАТИСТИКА БИРЖИ ═══ */
@@ -1537,7 +1601,7 @@ async function marketCompleteBuyRequest(env, lot, sellerName, serverId) {
 async function marketOnCryptoPaid(env, inv) {
   const lot = await marketGetLot(env, inv.lotId, true);
   const refund = () => creditUser(env, inv.username, inv.amountRub, 'Возврат: биржа');
-  if (!lot || lot.status !== 'reserved' || lot.reservedBy !== inv.username || (lot.reservedUntil || 0) <= Date.now()) {
+  if (!lot || lot.bot || lot.status !== 'reserved' || lot.reservedBy !== inv.username || (lot.reservedUntil || 0) <= Date.now()) {
     return refund();
   }
   const r = await marketCompleteBuyOffer(env, lot, inv.username, 'crypto');
@@ -1549,14 +1613,12 @@ async function marketOnCryptoPaid(env, inv) {
    ═══════════════════════════════════════════════════════════ */
 
 function agentCanBuy(agent, username) {
-  // tg_576016_pal не может покупать, пока не продаст все свои серверы
   if (String(username).toLowerCase() === 'tg_576016_pal') {
     const free = (agent.servers || []).filter(s => s.status === 'rented' && !s.locked).length;
     if (free > 0) return false;
   }
   return true;
 }
-
 function agentFreeModelsForSale(agent) {
   const set = new Set();
   for (const s of agent.servers || []) {
@@ -1564,7 +1626,6 @@ function agentFreeModelsForSale(agent) {
   }
   return [...set];
 }
-
 function agentPickServer(agent, modelId) {
   return (agent.servers || []).find(s => s.modelId === modelId && s.status === 'rented' && !s.locked);
 }
@@ -1609,15 +1670,14 @@ async function marketCleanupStale(env) {
   }
 }
 
-/* ═══ Тик агентов (раз в 5 минут) ═══ */
 async function agentTick(env) {
   const now = Date.now();
   await marketCleanupStale(env);
+  await marketPurgeOldBots(env);
 
   const agentsNames = agentUsernames(env);
   if (!agentsNames.length) return;
 
-  // Загружаем агентов
   const agents = [];
   for (const name of agentsNames) {
     const a = await getAgent(env, name);
@@ -1629,16 +1689,12 @@ async function agentTick(env) {
 
   let trades = 0;
 
-  // 1) Слот покупателя-агента: только один агент может держать активный sell-лот
   const metas = await marketListMeta(env);
-  const activeLots = metas.filter(x => x.s === 'active');
+  const activeLots = metas.filter(x => !x.bot && x.s === 'active');
 
   const agentSellLots = activeLots.filter(x => x.m === 'sell' && isAgent(x.o));
-  const agentBuyLots  = activeLots.filter(x => x.m === 'buy'  && isAgent(x.o));
-
   let slotHolder = agentSellLots.length ? agentSellLots[0].o : null;
 
-  // 2) Агенты-продавцы выставляют buy-лоты (продажа своих серверов)
   for (const agent of agents) {
     const mineActive = activeLots.filter(x => String(x.o).toLowerCase() === agent.username.toLowerCase());
     if (mineActive.length >= AGENT_LOTS_TARGET) continue;
@@ -1663,10 +1719,9 @@ async function agentTick(env) {
     srv.locked = `market:${id}`;
     await saveAgent(env, agent);
     await marketSaveLot(env, lot);
-    activeLots.push({ id, m: 'buy', s: 'active', o: agent.username, mid: model.id, p: price, c: now, ag: 1 });
+    activeLots.push({ id, m: 'buy', s: 'active', o: agent.username, mid: model.id, p: price, c: now });
   }
 
-  // 3) Слот покупателя: если свободен — занимает первый агент, кому можно покупать
   if (!slotHolder) {
     for (const agent of agents) {
       if (!agentCanBuy(agent, agent.username)) continue;
@@ -1691,14 +1746,12 @@ async function agentTick(env) {
       };
       await saveAgent(env, agent);
       await marketSaveLot(env, lot);
-      activeLots.push({ id, m: 'sell', s: 'active', o: agent.username, mid: model.id, p: price, c: now, ag: 1 });
+      activeLots.push({ id, m: 'sell', s: 'active', o: agent.username, mid: model.id, p: price, c: now });
       slotHolder = agent.username;
       break;
     }
   }
 
-  // 4) Матчинг
-  // 4.1. Агент-покупатель (sell) ↔ любой продавец (buy), кроме себя
   if (slotHolder) {
     const sellLots = activeLots.filter(x => x.m === 'sell' && String(x.o).toLowerCase() === slotHolder.toLowerCase());
     const buyLots  = activeLots.filter(x => x.m === 'buy' && String(x.o).toLowerCase() !== slotHolder.toLowerCase());
@@ -1708,7 +1761,7 @@ async function agentTick(env) {
       const buyerAgent = agents.find(a => a.username.toLowerCase() === String(sl.o).toLowerCase());
       if (!buyerAgent) continue;
 
-      const match = buyLots.find(b => b.mid === sl.mid && b.p <= sl.p * (1 + AGENT_BUY_MAX_MARKUP));
+      const match = buyLots.find(b => b.mid === sl.mid && b.p <= sl.p);
       if (!match) continue;
 
       const lot = await marketGetLot(env, match.id, true);
@@ -1720,12 +1773,10 @@ async function agentTick(env) {
       const need = r2(price + fee);
       if ((Number(buyerAgent.balance) || 0) < need) continue;
 
-      // Проверка диапазона +1..+60% от каталога
       const model = SERVER_CATALOG[lot.modelId];
       if (!model) continue;
       if (price > model.price * (1 + AGENT_BUY_MAX_MARKUP)) continue;
 
-      // Забираем сервер у продавца
       const sellerKey = `user:${lot.owner.toLowerCase()}`;
       const sellerRaw = await env.WITHDRAWALS.get(sellerKey);
       if (!sellerRaw) continue;
@@ -1735,7 +1786,6 @@ async function agentTick(env) {
 
       const [srv] = seller.servers.splice(srvIdx, 1);
       delete srv.locked;
-
       const sellerNet = r2(price - fee);
       seller.balance = r2((Number(seller.balance) || 0) + sellerNet);
       txPush(seller, `Биржа: продажа ${lot.modelName}`, sellerNet, true);
@@ -1761,7 +1811,6 @@ async function agentTick(env) {
     }
   }
 
-  // 4.2. Пользователь-покупатель (sell) ↔ агент-продавец (buy)
   const userSellLots = activeLots.filter(x => x.m === 'sell' && !isAgent(x.o));
   const agentBuyLotsNow = activeLots.filter(x => x.m === 'buy' && isAgent(x.o));
   for (const usl of userSellLots) {
@@ -1809,15 +1858,13 @@ async function agentTick(env) {
     trades++;
   }
 
-  // 4.3. Правило 5 минут: висящие лоты ≥ 5 мин принудительно исполняются агентом
   const forceCutoff = now - AGENT_FORCE_WINDOW_MS;
   const staleMetas = activeLots.filter(x => (x.c || 0) <= forceCutoff);
   for (const m of staleMetas) {
     if (trades >= AGENT_MAX_TRADES_PER_RUN) break;
     const lot = await marketGetLot(env, m.id, true);
-    if (!lot || lot.status !== 'active') continue;
+    if (!lot || lot.bot || lot.status !== 'active') continue;
 
-    // 4.3.1. Висит продажа (buy) — агент выкупает
     if (lot.mode === 'buy') {
       if (!AGENT_MODELS_FOR_BUY.includes(lot.modelId)) continue;
       const model = SERVER_CATALOG[lot.modelId];
@@ -1827,7 +1874,6 @@ async function agentTick(env) {
       const need = r2(price + fee);
       if (price > model.price * (1 + AGENT_BUY_MAX_MARKUP)) continue;
 
-      // Ищем агента, кто может купить, не владелец лота
       let buyerAgent = null;
       for (const a of agents) {
         if (a.username.toLowerCase() === lot.owner.toLowerCase()) continue;
@@ -1869,7 +1915,6 @@ async function agentTick(env) {
       continue;
     }
 
-    // 4.3.2. Висит заявка на покупку (sell) — агент продаёт свой сервер
     if (lot.mode === 'sell') {
       if (!AGENT_MODELS_FOR_BUY.includes(lot.modelId)) continue;
       const model = SERVER_CATALOG[lot.modelId];
@@ -1877,7 +1922,6 @@ async function agentTick(env) {
       const price = Number(lot.escrow || lot.price) || 0;
       if (price < model.price * (1 + AGENT_BUY_MIN_MARKUP)) continue;
 
-      // Ищем агента с подходящим свободным сервером
       let sellerAgent = null;
       for (const a of agents) {
         if (a.username.toLowerCase() === lot.owner.toLowerCase()) continue;
