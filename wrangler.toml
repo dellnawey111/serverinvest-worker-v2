@@ -5,10 +5,12 @@ compatibility_date = "2024-01-01"
 [triggers]
 crons = ["*/5 * * * *"]
 
+# Старый KV — доступен как KV_OLD (только для миграции)
 [[kv_namespaces]]
-binding = "WITHDRAWALS"
+binding = "KV_OLD"
 id = "01d9483f191a4d5db01ccb7bc8ab602f"
 
+# Новая D1
 [[d1_databases]]
 binding = "DB"
 database_name = "serverinvest-db"
