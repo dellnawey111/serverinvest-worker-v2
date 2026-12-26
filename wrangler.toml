@@ -2,13 +2,17 @@ name = "serverinvest-worker-v2"
 main = "worker.js"
 compatibility_date = "2024-01-01"
 
-# ── Cron отключён: воркер не запускает agentTick / accrueDailyIncome / processQueue ──
-# [triggers]
-# crons = ["*/5 * * * *"]
+[triggers]
+crons = ["*/5 * * * *"]
 
 [[kv_namespaces]]
 binding = "WITHDRAWALS"
 id = "01d9483f191a4d5db01ccb7bc8ab602f"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "serverinvest-db"
+database_id = "ddb040a7-aa93-4b76-a396-b5cbd3487e74"
 
 [vars]
 BROADCAST_BATCH = "30"
