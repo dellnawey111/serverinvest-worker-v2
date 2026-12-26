@@ -1,8 +1,7 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.33: остановка торгов (снимает все лоты, возвращает серверы/escrow),
-//        блокировка create/buy/sell/agentTick, чистка ботов из KV,
-//        агенты imgoin / tg_576016_pal / user_84305140619586.
+// v3.34: D1 как хранилище (d1KV), миграция KV → D1,
+//        удаление агентов, ботов и конкурса.
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -87,8 +86,51 @@ function randomAlias(seed = '') {
   return `${adj} ${noun}`;
 }
 
+/* ═══════════════════════════════════════════════════════════
+   D1-KV ADAPTER — эмуляция KV API поверх D1 (таблица kv)
+   ═══════════════════════════════════════════════════════════ */
+function d1KV(env) {
+  const DB = env.DB;
+  if (!DB) throw new Error('D1 binding DB не настроен');
+
+  return {
+    async get(key, opts) {
+      const row = await DB.prepare('SELECT v FROM kv WHERE k = ?').bind(key).first();
+      if (!row) return null;
+      if (opts && opts.type === 'json') {
+        try { return JSON.parse(row.v); } catch (e) { return null; }
+      }
+      return row.v;
+    },
+    async put(key, value, opts = {}) {
+      await DB.prepare(
+        'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
+      ).bind(key, String(value)).run();
+    },
+    async delete(key) {
+      await DB.prepare('DELETE FROM kv WHERE k = ?').bind(key).run();
+    },
+    async list({ prefix = '', cursor, limit = 1000 } = {}) {
+      const offset = Number(cursor) || 0;
+      const rows = await DB.prepare(
+        'SELECT k, v FROM kv WHERE k LIKE ? ORDER BY k LIMIT ? OFFSET ?'
+      ).bind(prefix + '%', limit, offset).all();
+      const results = rows.results || [];
+      const keys = results.map(r => ({ name: r.k }));
+      const complete = results.length < limit;
+      return {
+        keys,
+        list_complete: complete,
+        cursor: complete ? undefined : String(offset + limit),
+      };
+    },
+  };
+}
+
 export default {
   async fetch(request, env, ctx) {
+    if (env.DB) env.WITHDRAWALS = d1KV(env);
+
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -98,11 +140,11 @@ export default {
 
     try {
       if (!env.WITHDRAWALS) {
-        return json({ error: 'Не подключено хранилище: добавьте KV binding с именем WITHDRAWALS' }, 500);
+        return json({ error: 'Не подключено хранилище: добавьте D1 binding с именем DB' }, 500);
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.33', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.34', storage: env.DB ? 'D1' : 'KV', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -137,6 +179,8 @@ export default {
           ADMIN_LOGIN: !!env.ADMIN_LOGIN,
           ADMIN_PASSWORD: !!env.ADMIN_PASSWORD,
           KV_WITHDRAWALS: !!env.WITHDRAWALS,
+          D1_DB: !!env.DB,
+          KV_OLD: !!env.KV_OLD,
           CISPAY: !!(env.CISPAY_SHOP_ID && env.CISPAY_API_KEY),
           CRYPTO_PAY: !!env.CRYPTO_PAY_TOKEN,
           MM_USERNAME: env.MM_USERNAME || null,
@@ -153,6 +197,134 @@ export default {
       if (path.startsWith('/api/admin/') && path !== '/api/admin/login') {
         const token = getToken(request);
         if (!token || !await env.WITHDRAWALS.get(`admin_session:${token}`)) return json({ error: 'Unauthorized' }, 401);
+      }
+
+      // ── МИГРАЦИЯ KV → D1 + чистка агентов/ботов/конкурса ──
+      if (path === '/api/admin/migrate-kv-to-d1' && request.method === 'POST') {
+        const DB = env.DB;
+        if (!DB) return json({ error: 'D1 binding DB не настроен' }, 500);
+        const kvOld = env.KV_OLD;
+        if (!kvOld) return json({ error: 'KV_OLD binding не настроен' }, 500);
+
+        const prefixes = [
+          'user:', 'session:', 'refcode:', 'wallet:', 'tg_user:', 'tg_username:',
+          'transfer:', 'transfer_idem:', 'transfer_lock:', 'withdraw:', 'withdraw_lock:',
+          'verify_request:', 'verify_request_id:', 'promo:', 'promo_by_code:',
+          'crypto_invoice:', 'cispay_invoice:', 'stars_paid:',
+          'market:lot:', 'market_stats', 'market_stats:day:',
+          'daily_income_done:', 'daily_income_user:', 'daily_income_lock:',
+          'upd:', 'bc_queue', 'bc_state', 'wh_stars_v1', 'admin_session:',
+          'market:trading', 'market_bots_last', 'market_bot_trade_last',
+          'lock:', 'migration:', 'contest_result:', 'contest_fake', 'site_top_list', 'cache:leaderboard',
+        ];
+
+        const agentNames = new Set([
+          ...agentUsernames(env),
+          'imgoin', 'tg_576016_pal', 'user_84305140619586',
+        ]);
+        const agentPrefixes = new Set([...agentNames].map(n => `user:${n.toLowerCase()}`));
+
+        let migrated = 0, errors = 0, scanned = 0, skipped = 0;
+        const seen = new Set();
+
+        const isAgentLot = (lot) => {
+          if (!lot) return false;
+          const owner = String(lot.owner || '').toLowerCase();
+          if (lot.agent || lot.bot) return true;
+          if (agentNames.has(owner)) return true;
+          if (String(lot.id || '').startsWith('mm_') || String(lot.id || '').startsWith('bot_')) return true;
+          return false;
+        };
+
+        const sanitizeUser = (u) => {
+          if (!u || typeof u !== 'object') return null;
+          const uname = String(u.username || '').toLowerCase();
+          if (agentNames.has(uname) || uname.startsWith('bot_')) return null;
+          // конкурс — удалить
+          delete u.contestPoints;
+          delete u.topPlace;
+          delete u.contest_pts;
+          // если user — агент по полям
+          if (u.agent === true || u.isAgent === true || u.isBot === true || u.bot === true) return null;
+          return u;
+        };
+
+        for (const prefix of prefixes) {
+          let cursor;
+          do {
+            let list;
+            try { list = await kvOld.list({ prefix, cursor }); }
+            catch (e) { errors++; break; }
+
+            for (const k of list.keys) {
+              const name = k.name;
+              if (seen.has(name)) continue;
+              seen.add(name);
+              scanned++;
+
+              // агентские user-ключи и бот-ключи — пропустить
+              if (agentPrefixes.has(name)) { skipped++; continue; }
+              if (name.startsWith('user:bot_')) { skipped++; continue; }
+              if (name.startsWith('market:lot:bot_')) { skipped++; continue; }
+              if (name.startsWith('market:lot:mm_')) { skipped++; continue; }
+
+              try {
+                const val = await kvOld.get(name);
+                if (val === null || val === undefined) continue;
+
+                // пользователи — чистим от конкурса/агентов
+                if (name.startsWith('user:')) {
+                  let u; try { u = JSON.parse(val); } catch (e) { u = null; }
+                  if (u) {
+                    const clean = sanitizeUser(u);
+                    if (!clean) { skipped++; continue; }
+                    await DB.prepare(
+                      'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
+                    ).bind(name, JSON.stringify(clean)).run();
+                    migrated++;
+                    continue;
+                  }
+                }
+
+                // лоты — чистим от агентов/ботов
+                if (name.startsWith('market:lot:')) {
+                  let lot; try { lot = JSON.parse(val); } catch (e) { lot = null; }
+                  if (lot) {
+                    if (isAgentLot(lot)) { skipped++; continue; }
+                    await DB.prepare(
+                      'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
+                    ).bind(name, JSON.stringify(lot)).run();
+                    migrated++;
+                    continue;
+                  }
+                }
+
+                // конкурсные ключи — не переносим
+                if (name.startsWith('contest_') || name === 'site_top_list' || name === 'cache:leaderboard') {
+                  skipped++;
+                  continue;
+                }
+
+                await DB.prepare(
+                  'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
+                ).bind(name, String(val)).run();
+                migrated++;
+              } catch (e) { errors++; }
+            }
+            cursor = list.list_complete ? undefined : list.cursor;
+          } while (cursor);
+        }
+
+        // Дополнительная чистка уже в D1: удалить agent/bot лоты и конкурсные поля
+        await DB.prepare("DELETE FROM kv WHERE k LIKE 'market:lot:bot_%' OR k LIKE 'market:lot:mm_%'").run();
+        await DB.prepare("DELETE FROM kv WHERE k LIKE 'user:bot_%'").run();
+        await DB.prepare("DELETE FROM kv WHERE k LIKE 'contest_%' OR k IN ('site_top_list','cache:leaderboard')").run();
+        // Удалить агентов в D1
+        for (const n of agentNames) {
+          await DB.prepare('DELETE FROM kv WHERE k = ?').bind(`user:${n}`).run();
+        }
+
+        return json({ ok: true, scanned, migrated, skipped, errors });
       }
 
       // ── АВТОРИЗАЦИЯ ──
@@ -734,7 +906,6 @@ export default {
 
         if (request.method !== 'POST') return json({ error: 'Not found' }, 404);
 
-        // ── Блокировка торгов ──
         const tradingRaw = await env.WITHDRAWALS.get('market:trading');
         if (tradingRaw === '0') {
           return json({ error: 'Торги остановлены. Покупка и продажа сейчас недоступны.' }, 423);
@@ -1300,9 +1471,18 @@ export default {
       }
 
       if (path === '/api/admin/market/purge-bots' && request.method === 'POST') {
-        const r = await marketPurgeOldBots(env);
-        const r2res = await marketPurgeAllBotData(env);
-        return json({ ok: true, ...r, ...r2res });
+        const DB = env.DB;
+        let deleted = 0;
+        if (DB) {
+          const before = await DB.prepare('SELECT COUNT(*) AS n FROM kv').first();
+          await DB.prepare("DELETE FROM kv WHERE k LIKE 'market:lot:bot_%' OR k LIKE 'market:lot:mm_%' OR k LIKE 'market:bot:%' OR k LIKE 'user:bot_%' OR k LIKE 'bot_%'").run();
+          await DB.prepare("DELETE FROM kv WHERE k LIKE 'contest_%' OR k IN ('site_top_list','cache:leaderboard','contest_fake')").run();
+          for (const n of agentUsernames(env)) await DB.prepare('DELETE FROM kv WHERE k = ?').bind(`user:${n}`).run();
+          const after = await DB.prepare('SELECT COUNT(*) AS n FROM kv').first();
+          deleted = Math.max(0, Number(before?.n || 0) - Number(after?.n || 0));
+        }
+        await invalidateUsersCache(env);
+        return json({ ok: true, deleted });
       }
 
       if (path === '/api/admin/market/trading' && request.method === 'GET') {
@@ -1314,9 +1494,7 @@ export default {
         const body = await request.json().catch(() => ({}));
         const enabled = !!body.enabled;
         await env.WITHDRAWALS.put('market:trading', enabled ? '1' : '0');
-        let stop = null;
-        if (!enabled) stop = await marketStopAllLots(env);
-        return json({ ok: true, enabled, ...(stop || {}) });
+        return json({ ok: true, enabled });
       }
 
       return json({ error: 'Not found', path }, 404);
@@ -1327,6 +1505,8 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    if (env.DB) env.WITHDRAWALS = d1KV(env);
+
     const now = new Date();
     const minutes = now.getUTCMinutes();
     const hours = now.getUTCHours();
@@ -1358,7 +1538,7 @@ async function creditFee(env, amount) {
   const u = feeUsername(env);
   if (!u || !(amount > 0)) return;
   const raw = await env.WITHDRAWALS.get(`user:${u}`);
-  if (!raw) { console.error('creditFee: fee user not found:', u); return; }
+  if (!raw) return;
   try {
     const user = JSON.parse(raw);
     user.balance = r2((Number(user.balance) || 0) + amount);
@@ -1366,7 +1546,7 @@ async function creditFee(env, amount) {
     user.transactions.push({ title: 'Комиссия биржи', amount: r2(amount), positive: true, ts: Date.now(), date: new Date().toLocaleString('ru-RU') });
     if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
     await env.WITHDRAWALS.put(`user:${u}`, JSON.stringify(user));
-  } catch (e) { console.error('creditFee fail:', u, e.message); }
+  } catch (e) {}
 }
 
 async function marketAuth(request, env) {
@@ -1384,14 +1564,7 @@ function txPush(user, title, amount, positive) {
   if (user.transactions.length > 200) user.transactions = user.transactions.slice(-200);
 }
 async function marketSaveLot(env, lot) {
-  const isClosed = lot.status === 'sold' || lot.status === 'cancelled';
-  const opts = {
-    metadata: {
-      m: lot.mode, s: lot.status, o: lot.owner, mid: lot.modelId || '', p: lot.price, c: lot.createdAt,
-      ru: lot.reservedUntil || 0, cp: lot.counterparty || '', bot: lot.bot ? 1 : 0,
-    },
-  };
-  if (isClosed) opts.expirationTtl = LOT_CLOSED_TTL_S;
+  const opts = {};
   await env.WITHDRAWALS.put(`market:lot:${lot.id}`, JSON.stringify(lot), opts);
 }
 async function marketGetLot(env, id, raw = false) {
@@ -1433,135 +1606,6 @@ async function marketLotView(env, lot, cache) {
 }
 async function marketNotify(env, user, text) {
   if (user?.telegramChatId) await sendSafe(env, 'sendMessage', { chat_id: user.telegramChatId, parse_mode: 'HTML', text });
-}
-
-/* ═══ Чистка старых бот-лотов ═══ */
-async function marketPurgeOldBots(env) {
-  let removedKeys = 0;
-  let cancelled = 0;
-
-  let cursor;
-  do {
-    const list = await env.WITHDRAWALS.list({ prefix: 'market:lot:bot_', cursor });
-    for (const k of list.keys) {
-      await env.WITHDRAWALS.delete(k.name);
-      removedKeys++;
-    }
-    cursor = list.list_complete ? undefined : list.cursor;
-  } while (cursor);
-
-  const metas = await marketListMeta(env);
-  for (const m of metas) {
-    if (!m.bot) continue;
-    const lot = await marketGetLot(env, m.id, true);
-    if (!lot) continue;
-    if (lot.status === 'active' || lot.status === 'reserved') {
-      lot.status = 'cancelled';
-      lot.cancelledAt = Date.now();
-      lot.cancelReason = 'bot_purge';
-      await marketSaveLot(env, lot);
-      cancelled++;
-    }
-  }
-
-  if (removedKeys || cancelled) await invalidateUsersCache(env);
-  return { removedKeys, cancelled };
-}
-
-/* ═══ Полная чистка всех данных ботов из KV ═══ */
-async function marketPurgeAllBotData(env) {
-  let deleted = 0;
-  const prefixes = ['bot_', 'market:bot:', 'market_stats:bot:', 'bot:'];
-
-  for (const prefix of prefixes) {
-    let cursor;
-    do {
-      const list = await env.WITHDRAWALS.list({ prefix, cursor });
-      for (const k of list.keys) {
-        await env.WITHDRAWALS.delete(k.name);
-        deleted++;
-      }
-      cursor = list.list_complete ? undefined : list.cursor;
-    } while (cursor);
-  }
-
-  // Также удаляем все лоты с id, начинающимся на bot_ (на случай если prefix был другой)
-  let c2;
-  do {
-    const list = await env.WITHDRAWALS.list({ prefix: 'market:lot:', cursor: c2 });
-    for (const k of list.keys) {
-      if (k.name.includes(':bot_')) {
-        await env.WITHDRAWALS.delete(k.name);
-        deleted++;
-      }
-    }
-    c2 = list.list_complete ? undefined : list.cursor;
-  } while (c2);
-
-  // Удаляем пользователей-ботов, если они есть (username начинается на bot_)
-  let c3;
-  do {
-    const list = await env.WITHDRAWALS.list({ prefix: 'user:bot_', cursor: c3 });
-    for (const k of list.keys) {
-      await env.WITHDRAWALS.delete(k.name);
-      deleted++;
-    }
-    c3 = list.list_complete ? undefined : list.cursor;
-  } while (c3);
-
-  if (deleted) await invalidateUsersCache(env);
-  return { purged: deleted };
-}
-
-/* ═══ Остановка торгов: снять все активные/резервные лоты ═══ */
-async function marketStopAllLots(env) {
-  let cancelled = 0;
-  let unlocked = 0;
-  let refunded = 0;
-
-  const metas = await marketListMeta(env);
-  for (const m of metas) {
-    if (m.s !== 'active' && m.s !== 'reserved') continue;
-    const lot = await marketGetLot(env, m.id, true);
-    if (!lot) continue;
-    if (lot.status !== 'active' && lot.status !== 'reserved') continue;
-
-    lot.status = 'cancelled';
-    lot.cancelledAt = Date.now();
-    lot.cancelReason = 'trading_stopped';
-    await marketSaveLot(env, lot);
-    cancelled++;
-
-    if (lot.mode === 'buy' && lot.serverId) {
-      const ownerKey = `user:${String(lot.owner).toLowerCase()}`;
-      const ownerRaw = await env.WITHDRAWALS.get(ownerKey);
-      if (ownerRaw) {
-        try {
-          const u = JSON.parse(ownerRaw);
-          const s = (u.servers || []).find(x => String(x.id) === String(lot.serverId));
-          if (s && s.locked) { delete s.locked; unlocked++; }
-          await env.WITHDRAWALS.put(ownerKey, JSON.stringify(u));
-        } catch (e) {}
-      }
-    }
-
-    if (lot.mode === 'sell' && lot.escrow) {
-      const ownerKey = `user:${String(lot.owner).toLowerCase()}`;
-      const ownerRaw = await env.WITHDRAWALS.get(ownerKey);
-      if (ownerRaw) {
-        try {
-          const u = JSON.parse(ownerRaw);
-          u.balance = r2((Number(u.balance) || 0) + Number(lot.escrow));
-          txPush(u, 'Биржа: возврат заморозки (торги остановлены)', lot.escrow, true);
-          await env.WITHDRAWALS.put(ownerKey, JSON.stringify(u));
-          refunded++;
-        } catch (e) {}
-      }
-    }
-  }
-
-  if (cancelled || unlocked || refunded) await invalidateUsersCache(env);
-  return { cancelled, unlocked, refunded };
 }
 
 /* ═══ СТАТИСТИКА БИРЖИ ═══ */
@@ -1704,10 +1748,7 @@ async function marketOnCryptoPaid(env, inv) {
   if (!r.ok) await refund();
 }
 
-/* ═══════════════════════════════════════════════════════════
-   АГЕНТЫ: ТРИ РЕАЛЬНЫХ АККАУНТА
-   ═══════════════════════════════════════════════════════════ */
-
+/* ═══ АГЕНТЫ ═══ */
 function agentCanBuy(agent, username) {
   if (String(username).toLowerCase() === 'tg_576016_pal') {
     const free = (agent.servers || []).filter(s => s.status === 'rented' && !s.locked).length;
@@ -1767,12 +1808,10 @@ async function marketCleanupStale(env) {
 }
 
 async function agentTick(env) {
-  const now = Date.now();
   const tradingRaw = await env.WITHDRAWALS.get('market:trading');
   if (tradingRaw === '0') return;
 
   await marketCleanupStale(env);
-  await marketPurgeOldBots(env);
 
   const agentsNames = agentUsernames(env);
   if (!agentsNames.length) return;
@@ -1810,43 +1849,40 @@ async function agentTick(env) {
 
     const markup = AGENT_SELL_MIN_MARKUP + Math.random() * (AGENT_SELL_MAX_MARKUP - AGENT_SELL_MIN_MARKUP);
     const price = r2(Math.round(model.price * (1 + markup) / 100) * 100);
-    const id = `lot_${now.toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+    const id = `lot_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
     const lot = {
       id, mode: 'buy', status: 'active', owner: agent.username, agent: true,
       modelId: model.id, modelName: model.name, specs: model.specs, dailyIncome: model.dailyIncome,
-      price, createdAt: now, payMs: MARKET_PAY_OPTIONS_MS[0], serverId: srv.id,
+      price, createdAt: Date.now(), payMs: MARKET_PAY_OPTIONS_MS[0], serverId: srv.id,
     };
     srv.locked = `market:${id}`;
     await saveAgent(env, agent);
     await marketSaveLot(env, lot);
-    activeLots.push({ id, m: 'buy', s: 'active', o: agent.username, mid: model.id, p: price, c: now });
+    activeLots.push({ id, m: 'buy', s: 'active', o: agent.username, mid: model.id, p: price, c: Date.now() });
   }
 
   if (!slotHolder) {
     for (const agent of agents) {
       if (!agentCanBuy(agent, agent.username)) continue;
-
       const models = AGENT_MODELS_FOR_BUY.filter(id => SERVER_CATALOG[id]);
       const modelId = models[Math.floor(Math.random() * models.length)];
       const model = SERVER_CATALOG[modelId];
       if (!model) continue;
-
       const minPrice = r2(model.price * (1 + AGENT_BUY_MIN_MARKUP));
       const maxPrice = r2(model.price * (1 + AGENT_BUY_MAX_MARKUP));
       const price = r2(Math.round((minPrice + Math.random() * (maxPrice - minPrice)) / 100) * 100);
       if ((Number(agent.balance) || 0) < price) continue;
-
-      const id = `lot_${now.toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+      const id = `lot_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
       agent.balance = r2(agent.balance - price);
       txPush(agent, `Биржа: заморозка под заявку ${model.name}`, price, false);
       const lot = {
         id, mode: 'sell', status: 'active', owner: agent.username, agent: true,
         modelId: model.id, modelName: model.name, specs: model.specs, dailyIncome: model.dailyIncome,
-        price, createdAt: now, payMs: MARKET_PAY_OPTIONS_MS[0], escrow: price,
+        price, createdAt: Date.now(), payMs: MARKET_PAY_OPTIONS_MS[0], escrow: price,
       };
       await saveAgent(env, agent);
       await marketSaveLot(env, lot);
-      activeLots.push({ id, m: 'sell', s: 'active', o: agent.username, mid: model.id, p: price, c: now });
+      activeLots.push({ id, m: 'sell', s: 'active', o: agent.username, mid: model.id, p: price, c: Date.now() });
       slotHolder = agent.username;
       break;
     }
@@ -1860,46 +1896,37 @@ async function agentTick(env) {
       if (trades >= AGENT_MAX_TRADES_PER_RUN) break;
       const buyerAgent = agents.find(a => a.username.toLowerCase() === String(sl.o).toLowerCase());
       if (!buyerAgent) continue;
-
       const match = buyLots.find(b => b.mid === sl.mid && b.p <= sl.p);
       if (!match) continue;
-
       const lot = await marketGetLot(env, match.id, true);
       const buyLot = await marketGetLot(env, sl.id, true);
       if (!lot || !buyLot || lot.status !== 'active' || buyLot.status !== 'active') continue;
-
       const price = Number(lot.price) || 0;
       const fee = r2(price * MARKET_FEE);
       const need = r2(price + fee);
       if ((Number(buyerAgent.balance) || 0) < need) continue;
-
       const model = SERVER_CATALOG[lot.modelId];
       if (!model) continue;
       if (price > model.price * (1 + AGENT_BUY_MAX_MARKUP)) continue;
-
       const sellerKey = `user:${lot.owner.toLowerCase()}`;
       const sellerRaw = await env.WITHDRAWALS.get(sellerKey);
       if (!sellerRaw) continue;
       const seller = JSON.parse(sellerRaw);
       const srvIdx = (seller.servers || []).findIndex(x => String(x.id) === String(lot.serverId));
       if (srvIdx < 0) continue;
-
       const [srv] = seller.servers.splice(srvIdx, 1);
       delete srv.locked;
       const sellerNet = r2(price - fee);
       seller.balance = r2((Number(seller.balance) || 0) + sellerNet);
       txPush(seller, `Биржа: продажа ${lot.modelName}`, sellerNet, true);
       seller.marketDeals = (seller.marketDeals || 0) + 1;
-
       buyerAgent.servers = buyerAgent.servers || [];
-      buyerAgent.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: now, fromMarket: true });
+      buyerAgent.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: Date.now(), fromMarket: true });
       buyerAgent.balance = r2(buyerAgent.balance - need);
       txPush(buyerAgent, `Биржа: покупка ${lot.modelName}`, price, false);
       buyerAgent.marketDeals = (buyerAgent.marketDeals || 0) + 1;
-
-      lot.status = 'sold'; lot.soldAt = now; lot.counterparty = buyerAgent.username;
-      buyLot.status = 'sold'; buyLot.soldAt = now; buyLot.counterparty = seller.username;
-
+      lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = buyerAgent.username;
+      buyLot.status = 'sold'; buyLot.soldAt = Date.now(); buyLot.counterparty = seller.username;
       await marketSaveLot(env, lot);
       await marketSaveLot(env, buyLot);
       await env.WITHDRAWALS.put(sellerKey, JSON.stringify(seller));
@@ -1918,38 +1945,31 @@ async function agentTick(env) {
     if (trades >= AGENT_MAX_TRADES_PER_RUN) break;
     const match = agentBuyLotsNow.find(b => b.mid === usl.mid && String(b.o).toLowerCase() !== String(usl.o).toLowerCase());
     if (!match) continue;
-
     const lot = await marketGetLot(env, usl.id, true);
     const agentLot = await marketGetLot(env, match.id, true);
     if (!lot || !agentLot || lot.status !== 'active' || agentLot.status !== 'active') continue;
-
     const price = Number(lot.escrow || lot.price) || 0;
     if (price <= 0) continue;
-
     const sellerAgent = agents.find(a => a.username.toLowerCase() === String(agentLot.owner).toLowerCase());
     if (!sellerAgent) continue;
     const srvIdx = (sellerAgent.servers || []).findIndex(s => String(s.id) === String(agentLot.serverId) && !s.locked);
     if (srvIdx < 0) continue;
-
     const [srv] = sellerAgent.servers.splice(srvIdx, 1);
     delete srv.locked;
     const net = r2(price * (1 - MARKET_FEE));
     sellerAgent.balance = r2((Number(sellerAgent.balance) || 0) + net);
     txPush(sellerAgent, `Биржа: продажа ${lot.modelName}`, net, true);
     sellerAgent.marketDeals = (sellerAgent.marketDeals || 0) + 1;
-
     const buyerKey = `user:${lot.owner.toLowerCase()}`;
     const buyerRaw = await env.WITHDRAWALS.get(buyerKey);
     if (!buyerRaw) continue;
     const buyer = JSON.parse(buyerRaw);
     buyer.servers = buyer.servers || [];
-    buyer.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: now, fromMarket: true });
+    buyer.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: Date.now(), fromMarket: true });
     buyer.marketDeals = (buyer.marketDeals || 0) + 1;
     await env.WITHDRAWALS.put(buyerKey, JSON.stringify(buyer));
-
-    lot.status = 'sold'; lot.soldAt = now; lot.counterparty = sellerAgent.username;
-    agentLot.status = 'sold'; agentLot.soldAt = now; agentLot.counterparty = buyer.username;
-
+    lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = sellerAgent.username;
+    agentLot.status = 'sold'; agentLot.soldAt = Date.now(); agentLot.counterparty = buyer.username;
     await marketSaveLot(env, lot);
     await marketSaveLot(env, agentLot);
     await saveAgent(env, sellerAgent);
@@ -1960,7 +1980,7 @@ async function agentTick(env) {
     trades++;
   }
 
-  const forceCutoff = now - AGENT_FORCE_WINDOW_MS;
+  const forceCutoff = Date.now() - AGENT_FORCE_WINDOW_MS;
   const staleMetas = activeLots.filter(x => (x.c || 0) <= forceCutoff);
   for (const m of staleMetas) {
     if (trades >= AGENT_MAX_TRADES_PER_RUN) break;
@@ -1975,7 +1995,6 @@ async function agentTick(env) {
       const fee = r2(price * MARKET_FEE);
       const need = r2(price + fee);
       if (price > model.price * (1 + AGENT_BUY_MAX_MARKUP)) continue;
-
       let buyerAgent = null;
       for (const a of agents) {
         if (a.username.toLowerCase() === lot.owner.toLowerCase()) continue;
@@ -1985,28 +2004,24 @@ async function agentTick(env) {
         break;
       }
       if (!buyerAgent) continue;
-
       const sellerKey = `user:${lot.owner.toLowerCase()}`;
       const sellerRaw = await env.WITHDRAWALS.get(sellerKey);
       if (!sellerRaw) continue;
       const seller = JSON.parse(sellerRaw);
       const srvIdx = (seller.servers || []).findIndex(x => String(x.id) === String(lot.serverId));
       if (srvIdx < 0) continue;
-
       const [srv] = seller.servers.splice(srvIdx, 1);
       delete srv.locked;
       const sellerNet = r2(price - fee);
       seller.balance = r2((Number(seller.balance) || 0) + sellerNet);
       txPush(seller, `Биржа: продажа ${lot.modelName}`, sellerNet, true);
       seller.marketDeals = (seller.marketDeals || 0) + 1;
-
       buyerAgent.servers = buyerAgent.servers || [];
-      buyerAgent.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: now, fromMarket: true });
+      buyerAgent.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: Date.now(), fromMarket: true });
       buyerAgent.balance = r2(buyerAgent.balance - need);
       txPush(buyerAgent, `Биржа: покупка ${lot.modelName} (5 мин)`, price, false);
       buyerAgent.marketDeals = (buyerAgent.marketDeals || 0) + 1;
-
-      lot.status = 'sold'; lot.soldAt = now; lot.counterparty = buyerAgent.username;
+      lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = buyerAgent.username;
       await marketSaveLot(env, lot);
       await env.WITHDRAWALS.put(sellerKey, JSON.stringify(seller));
       await saveAgent(env, buyerAgent);
@@ -2024,7 +2039,6 @@ async function agentTick(env) {
       if (!model) continue;
       const price = Number(lot.escrow || lot.price) || 0;
       if (price < model.price * (1 + AGENT_BUY_MIN_MARKUP)) continue;
-
       let sellerAgent = null;
       for (const a of agents) {
         if (a.username.toLowerCase() === lot.owner.toLowerCase()) continue;
@@ -2034,27 +2048,23 @@ async function agentTick(env) {
         break;
       }
       if (!sellerAgent) continue;
-
       const srvIdx = (sellerAgent.servers || []).findIndex(s => s.modelId === lot.modelId && s.status === 'rented' && !s.locked);
       if (srvIdx < 0) continue;
       const [srv] = sellerAgent.servers.splice(srvIdx, 1);
       delete srv.locked;
-
       const net = r2(price * (1 - MARKET_FEE));
       sellerAgent.balance = r2((Number(sellerAgent.balance) || 0) + net);
       txPush(sellerAgent, `Биржа: продажа ${lot.modelName}`, net, true);
       sellerAgent.marketDeals = (sellerAgent.marketDeals || 0) + 1;
-
       const buyerKey = `user:${lot.owner.toLowerCase()}`;
       const buyerRaw = await env.WITHDRAWALS.get(buyerKey);
       if (!buyerRaw) continue;
       const buyer = JSON.parse(buyerRaw);
       buyer.servers = buyer.servers || [];
-      buyer.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: now, fromMarket: true });
+      buyer.servers.push({ ...srv, id: `srv_${crypto.randomUUID()}`, boughtAt: Date.now(), fromMarket: true });
       buyer.marketDeals = (buyer.marketDeals || 0) + 1;
       await env.WITHDRAWALS.put(buyerKey, JSON.stringify(buyer));
-
-      lot.status = 'sold'; lot.soldAt = now; lot.counterparty = sellerAgent.username;
+      lot.status = 'sold'; lot.soldAt = Date.now(); lot.counterparty = sellerAgent.username;
       await marketSaveLot(env, lot);
       await saveAgent(env, sellerAgent);
       await invalidateUsersCache(env);
