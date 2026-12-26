@@ -1,9 +1,8 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.32: агенты imgoin, tg_576016_pal, user_84305140619586;
-//        комиссия одним put в конце agentTick;
-//        cleanupContestLegacy не крутится в scheduled;
-//        анонимные имена, верификация видна, бейджи скрыты.
+// v3.33: остановка торгов (снимает все лоты, возвращает серверы/escrow),
+//        блокировка create/buy/sell/agentTick, чистка ботов из KV,
+//        агенты imgoin / tg_576016_pal / user_84305140619586.
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -103,7 +102,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.32', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.33', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -691,6 +690,12 @@ export default {
         return json({ ok: true });
       }
 
+      // ── СТАТУС БИРЖИ (публичный) ──
+      if (path === '/api/market/status' && request.method === 'GET') {
+        const raw = await env.WITHDRAWALS.get('market:trading');
+        return json({ ok: true, tradingEnabled: raw !== '0' });
+      }
+
       // ── БИРЖА ──
       if (path.startsWith('/api/market/')) {
         const auth = await marketAuth(request, env);
@@ -728,6 +733,13 @@ export default {
         }
 
         if (request.method !== 'POST') return json({ error: 'Not found' }, 404);
+
+        // ── Блокировка торгов ──
+        const tradingRaw = await env.WITHDRAWALS.get('market:trading');
+        if (tradingRaw === '0') {
+          return json({ error: 'Торги остановлены. Покупка и продажа сейчас недоступны.' }, 423);
+        }
+
         const body = await request.json().catch(() => ({}));
 
         if (path === '/api/market/create') {
@@ -1289,7 +1301,22 @@ export default {
 
       if (path === '/api/admin/market/purge-bots' && request.method === 'POST') {
         const r = await marketPurgeOldBots(env);
-        return json({ ok: true, ...r });
+        const r2res = await marketPurgeAllBotData(env);
+        return json({ ok: true, ...r, ...r2res });
+      }
+
+      if (path === '/api/admin/market/trading' && request.method === 'GET') {
+        const raw = await env.WITHDRAWALS.get('market:trading');
+        return json({ ok: true, enabled: raw !== '0' });
+      }
+
+      if (path === '/api/admin/market/trading' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const enabled = !!body.enabled;
+        await env.WITHDRAWALS.put('market:trading', enabled ? '1' : '0');
+        let stop = null;
+        if (!enabled) stop = await marketStopAllLots(env);
+        return json({ ok: true, enabled, ...(stop || {}) });
       }
 
       return json({ error: 'Not found', path }, 404);
@@ -1306,34 +1333,8 @@ export default {
     if (hours === 21 && minutes < 5) ctx.waitUntil(accrueDailyIncome(env));
     ctx.waitUntil(processQueue(env, { maxMs: 25000 }));
     ctx.waitUntil(agentTick(env));
-    // cleanupContestLegacy больше не вызываем: он одноразовый и перетирал user:* параллельно с agentTick
   }
 };
-
-// ── Разовые чистки конкурса (оставлена на случай ручного вызова) ──
-async function cleanupContestLegacy(env) {
-  const STATE_KEY = 'migration:contest_cleanup';
-  const st = JSON.parse((await env.WITHDRAWALS.get(STATE_KEY)) || '{}');
-  if (st.done) return;
-  if (!st.started) {
-    for (const k of ['contest_fake', 'site_top_list', 'cache:leaderboard']) await env.WITHDRAWALS.delete(k);
-    const l = await env.WITHDRAWALS.list({ prefix: 'contest_result:' });
-    for (const k of l.keys.slice(0, 20)) await env.WITHDRAWALS.delete(k.name);
-    st.started = true;
-  }
-  const BATCH = 20;
-  const page = await env.WITHDRAWALS.list({ prefix: 'user:', limit: BATCH, cursor: st.cursor || undefined });
-  for (const k of page.keys) {
-    const raw = await env.WITHDRAWALS.get(k.name); if (!raw) continue;
-    let u; try { u = JSON.parse(raw); } catch (e) { continue; }
-    if (!u || typeof u !== 'object' || !('contestPoints' in u || 'topPlace' in u)) continue;
-    delete u.contestPoints; delete u.topPlace;
-    await env.WITHDRAWALS.put(k.name, JSON.stringify(u));
-  }
-  if (page.list_complete) { st.done = true; delete st.cursor; await invalidateUsersCache(env); }
-  else st.cursor = page.cursor;
-  await env.WITHDRAWALS.put(STATE_KEY, JSON.stringify(st));
-}
 
 // ── Утилиты ──
 async function jsonBody(request) {
@@ -1413,13 +1414,11 @@ async function marketListMeta(env) {
 }
 async function marketLotView(env, lot, cache) {
   if (lot.bot) return null;
-
   let o = cache[lot.owner];
   if (o === undefined) {
     const raw = await env.WITHDRAWALS.get(`user:${lot.owner.toLowerCase()}`);
     o = cache[lot.owner] = raw ? JSON.parse(raw) : null;
   }
-
   return {
     id: lot.id, mode: lot.mode, status: lot.status, modelId: lot.modelId, modelName: lot.modelName, specs: lot.specs,
     dailyIncome: lot.dailyIncome, price: lot.price, createdAt: lot.createdAt, soldAt: lot.soldAt || null,
@@ -1469,6 +1468,102 @@ async function marketPurgeOldBots(env) {
   return { removedKeys, cancelled };
 }
 
+/* ═══ Полная чистка всех данных ботов из KV ═══ */
+async function marketPurgeAllBotData(env) {
+  let deleted = 0;
+  const prefixes = ['bot_', 'market:bot:', 'market_stats:bot:', 'bot:'];
+
+  for (const prefix of prefixes) {
+    let cursor;
+    do {
+      const list = await env.WITHDRAWALS.list({ prefix, cursor });
+      for (const k of list.keys) {
+        await env.WITHDRAWALS.delete(k.name);
+        deleted++;
+      }
+      cursor = list.list_complete ? undefined : list.cursor;
+    } while (cursor);
+  }
+
+  // Также удаляем все лоты с id, начинающимся на bot_ (на случай если prefix был другой)
+  let c2;
+  do {
+    const list = await env.WITHDRAWALS.list({ prefix: 'market:lot:', cursor: c2 });
+    for (const k of list.keys) {
+      if (k.name.includes(':bot_')) {
+        await env.WITHDRAWALS.delete(k.name);
+        deleted++;
+      }
+    }
+    c2 = list.list_complete ? undefined : list.cursor;
+  } while (c2);
+
+  // Удаляем пользователей-ботов, если они есть (username начинается на bot_)
+  let c3;
+  do {
+    const list = await env.WITHDRAWALS.list({ prefix: 'user:bot_', cursor: c3 });
+    for (const k of list.keys) {
+      await env.WITHDRAWALS.delete(k.name);
+      deleted++;
+    }
+    c3 = list.list_complete ? undefined : list.cursor;
+  } while (c3);
+
+  if (deleted) await invalidateUsersCache(env);
+  return { purged: deleted };
+}
+
+/* ═══ Остановка торгов: снять все активные/резервные лоты ═══ */
+async function marketStopAllLots(env) {
+  let cancelled = 0;
+  let unlocked = 0;
+  let refunded = 0;
+
+  const metas = await marketListMeta(env);
+  for (const m of metas) {
+    if (m.s !== 'active' && m.s !== 'reserved') continue;
+    const lot = await marketGetLot(env, m.id, true);
+    if (!lot) continue;
+    if (lot.status !== 'active' && lot.status !== 'reserved') continue;
+
+    lot.status = 'cancelled';
+    lot.cancelledAt = Date.now();
+    lot.cancelReason = 'trading_stopped';
+    await marketSaveLot(env, lot);
+    cancelled++;
+
+    if (lot.mode === 'buy' && lot.serverId) {
+      const ownerKey = `user:${String(lot.owner).toLowerCase()}`;
+      const ownerRaw = await env.WITHDRAWALS.get(ownerKey);
+      if (ownerRaw) {
+        try {
+          const u = JSON.parse(ownerRaw);
+          const s = (u.servers || []).find(x => String(x.id) === String(lot.serverId));
+          if (s && s.locked) { delete s.locked; unlocked++; }
+          await env.WITHDRAWALS.put(ownerKey, JSON.stringify(u));
+        } catch (e) {}
+      }
+    }
+
+    if (lot.mode === 'sell' && lot.escrow) {
+      const ownerKey = `user:${String(lot.owner).toLowerCase()}`;
+      const ownerRaw = await env.WITHDRAWALS.get(ownerKey);
+      if (ownerRaw) {
+        try {
+          const u = JSON.parse(ownerRaw);
+          u.balance = r2((Number(u.balance) || 0) + Number(lot.escrow));
+          txPush(u, 'Биржа: возврат заморозки (торги остановлены)', lot.escrow, true);
+          await env.WITHDRAWALS.put(ownerKey, JSON.stringify(u));
+          refunded++;
+        } catch (e) {}
+      }
+    }
+  }
+
+  if (cancelled || unlocked || refunded) await invalidateUsersCache(env);
+  return { cancelled, unlocked, refunded };
+}
+
 /* ═══ СТАТИСТИКА БИРЖИ ═══ */
 async function getMarketStats(env, scope = 'all') {
   let key = MARKET_STATS_KEY;
@@ -1509,7 +1604,6 @@ async function bumpMarketStats(env, { price, agentInvolved = false }) {
   await apply(MARKET_STATS_KEY, false);
   const msk = new Date(Date.now() + 3 * 3600 * 1000);
   await apply(MARKET_STATS_DAILY_PREFIX + msk.toISOString().slice(0, 10), true);
-  // creditFee вызывается в конце agentTick одним put, чтобы не терять комиссию при гонках KV
 }
 
 /* ═══ ПОКУПКА У ПОЛЬЗОВАТЕЛЯ/АГЕНТА ═══ */
@@ -1674,6 +1768,9 @@ async function marketCleanupStale(env) {
 
 async function agentTick(env) {
   const now = Date.now();
+  const tradingRaw = await env.WITHDRAWALS.get('market:trading');
+  if (tradingRaw === '0') return;
+
   await marketCleanupStale(env);
   await marketPurgeOldBots(env);
 
