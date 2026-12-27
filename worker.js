@@ -1,7 +1,6 @@
 // ═══════════════════════════════════════════════════════════
 // CLOUDFLARE WORKER — ServerInvest API
-// v3.34: D1 как хранилище (d1KV), миграция KV → D1,
-//        удаление агентов, ботов и конкурса.
+// v3.35: батчевая миграция KV → D1 (cursor/limit), D1 как хранилище
 // ═══════════════════════════════════════════════════════════
 
 const CORS_HEADERS = {
@@ -144,7 +143,7 @@ export default {
       }
 
       if (path === '/' && request.method === 'GET') {
-        return json({ ok: true, service: 'ServerInvest API', version: '3.34', storage: env.DB ? 'D1' : 'KV', ts: Date.now() });
+        return json({ ok: true, service: 'ServerInvest API', version: '3.35', storage: env.DB ? 'D1' : 'KV', ts: Date.now() });
       }
 
       if (path === '/webhook' && request.method === 'POST') {
@@ -199,33 +198,29 @@ export default {
         if (!token || !await env.WITHDRAWALS.get(`admin_session:${token}`)) return json({ error: 'Unauthorized' }, 401);
       }
 
-      // ── МИГРАЦИЯ KV → D1 + чистка агентов/ботов/конкурса ──
+      // ── МИГРАЦИЯ KV → D1 (батчами по cursor/limit) ──
       if (path === '/api/admin/migrate-kv-to-d1' && request.method === 'POST') {
         const DB = env.DB;
         if (!DB) return json({ error: 'D1 binding DB не настроен' }, 500);
         const kvOld = env.KV_OLD;
         if (!kvOld) return json({ error: 'KV_OLD binding не настроен' }, 500);
 
-        const prefixes = [
-          'user:', 'session:', 'refcode:', 'wallet:', 'tg_user:', 'tg_username:',
-          'transfer:', 'transfer_idem:', 'transfer_lock:', 'withdraw:', 'withdraw_lock:',
-          'verify_request:', 'verify_request_id:', 'promo:', 'promo_by_code:',
-          'crypto_invoice:', 'cispay_invoice:', 'stars_paid:',
-          'market:lot:', 'market_stats', 'market_stats:day:',
-          'daily_income_done:', 'daily_income_user:', 'daily_income_lock:',
-          'upd:', 'bc_queue', 'bc_state', 'wh_stars_v1', 'admin_session:',
-          'market:trading', 'market_bots_last', 'market_bot_trade_last',
-          'lock:', 'migration:', 'contest_result:', 'contest_fake', 'site_top_list', 'cache:leaderboard',
-        ];
+        const body = await request.json().catch(() => ({}));
+        const limit = Math.min(Math.max(parseInt(body.limit) || 25, 1), 25);
+        const cursorIn = body.cursor || undefined;
+
+        let list;
+        try {
+          list = await kvOld.list({ limit, cursor: cursorIn });
+        } catch (e) {
+          return json({ ok: false, error: 'KV list() error: ' + (e.message || e), errors: 1 }, 200);
+        }
 
         const agentNames = new Set([
           ...agentUsernames(env),
           'imgoin', 'tg_576016_pal', 'user_84305140619586',
         ]);
         const agentPrefixes = new Set([...agentNames].map(n => `user:${n.toLowerCase()}`));
-
-        let migrated = 0, errors = 0, scanned = 0, skipped = 0;
-        const seen = new Set();
 
         const isAgentLot = (lot) => {
           if (!lot) return false;
@@ -236,95 +231,95 @@ export default {
           return false;
         };
 
-        const sanitizeUser = (u) => {
+        const sanitizeUserMig = (u) => {
           if (!u || typeof u !== 'object') return null;
           const uname = String(u.username || '').toLowerCase();
           if (agentNames.has(uname) || uname.startsWith('bot_')) return null;
-          // конкурс — удалить
           delete u.contestPoints;
           delete u.topPlace;
           delete u.contest_pts;
-          // если user — агент по полям
           if (u.agent === true || u.isAgent === true || u.isBot === true || u.bot === true) return null;
           return u;
         };
 
-        for (const prefix of prefixes) {
-          let cursor;
-          do {
-            let list;
-            try { list = await kvOld.list({ prefix, cursor }); }
-            catch (e) { errors++; break; }
+        let scanned = 0, migrated = 0, skipped = 0, errors = 0;
+        const toWrite = [];
 
-            for (const k of list.keys) {
-              const name = k.name;
-              if (seen.has(name)) continue;
-              seen.add(name);
-              scanned++;
+        for (const k of list.keys) {
+          const name = k.name;
+          scanned++;
 
-              // агентские user-ключи и бот-ключи — пропустить
-              if (agentPrefixes.has(name)) { skipped++; continue; }
-              if (name.startsWith('user:bot_')) { skipped++; continue; }
-              if (name.startsWith('market:lot:bot_')) { skipped++; continue; }
-              if (name.startsWith('market:lot:mm_')) { skipped++; continue; }
+          if (agentPrefixes.has(name)) { skipped++; continue; }
+          if (name.startsWith('user:bot_')) { skipped++; continue; }
+          if (name.startsWith('market:lot:bot_')) { skipped++; continue; }
+          if (name.startsWith('market:lot:mm_')) { skipped++; continue; }
+          if (name.startsWith('contest_') || name === 'site_top_list' || name === 'cache:leaderboard') {
+            skipped++; continue;
+          }
 
-              try {
-                const val = await kvOld.get(name);
-                if (val === null || val === undefined) continue;
+          try {
+            const val = await kvOld.get(name);
+            if (val === null || val === undefined) { skipped++; continue; }
 
-                // пользователи — чистим от конкурса/агентов
-                if (name.startsWith('user:')) {
-                  let u; try { u = JSON.parse(val); } catch (e) { u = null; }
-                  if (u) {
-                    const clean = sanitizeUser(u);
-                    if (!clean) { skipped++; continue; }
-                    await DB.prepare(
-                      'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
-                    ).bind(name, JSON.stringify(clean)).run();
-                    migrated++;
-                    continue;
-                  }
-                }
-
-                // лоты — чистим от агентов/ботов
-                if (name.startsWith('market:lot:')) {
-                  let lot; try { lot = JSON.parse(val); } catch (e) { lot = null; }
-                  if (lot) {
-                    if (isAgentLot(lot)) { skipped++; continue; }
-                    await DB.prepare(
-                      'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
-                    ).bind(name, JSON.stringify(lot)).run();
-                    migrated++;
-                    continue;
-                  }
-                }
-
-                // конкурсные ключи — не переносим
-                if (name.startsWith('contest_') || name === 'site_top_list' || name === 'cache:leaderboard') {
-                  skipped++;
-                  continue;
-                }
-
-                await DB.prepare(
-                  'INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v'
-                ).bind(name, String(val)).run();
-                migrated++;
-              } catch (e) { errors++; }
+            if (name.startsWith('user:')) {
+              let u; try { u = JSON.parse(val); } catch (e) { u = null; }
+              if (u) {
+                const clean = sanitizeUserMig(u);
+                if (!clean) { skipped++; continue; }
+                toWrite.push({ k: name, v: JSON.stringify(clean) });
+                continue;
+              }
             }
-            cursor = list.list_complete ? undefined : list.cursor;
-          } while (cursor);
+
+            if (name.startsWith('market:lot:')) {
+              let lot; try { lot = JSON.parse(val); } catch (e) { lot = null; }
+              if (lot) {
+                if (isAgentLot(lot)) { skipped++; continue; }
+                toWrite.push({ k: name, v: JSON.stringify(lot) });
+                continue;
+              }
+            }
+
+            toWrite.push({ k: name, v: String(val) });
+          } catch (e) {
+            errors++;
+          }
         }
 
-        // Дополнительная чистка уже в D1: удалить agent/bot лоты и конкурсные поля
-        await DB.prepare("DELETE FROM kv WHERE k LIKE 'market:lot:bot_%' OR k LIKE 'market:lot:mm_%'").run();
-        await DB.prepare("DELETE FROM kv WHERE k LIKE 'user:bot_%'").run();
-        await DB.prepare("DELETE FROM kv WHERE k LIKE 'contest_%' OR k IN ('site_top_list','cache:leaderboard')").run();
-        // Удалить агентов в D1
-        for (const n of agentNames) {
-          await DB.prepare('DELETE FROM kv WHERE k = ?').bind(`user:${n}`).run();
+        if (toWrite.length) {
+          try {
+            const stmts = toWrite.map(({ k, v }) =>
+              DB.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, v)
+            );
+            await DB.batch(stmts);
+            migrated += toWrite.length;
+          } catch (e) {
+            errors += toWrite.length;
+          }
         }
 
-        return json({ ok: true, scanned, migrated, skipped, errors });
+        const done = list.list_complete === true;
+
+        if (done) {
+          try {
+            await DB.prepare("DELETE FROM kv WHERE k LIKE 'market:lot:bot_%' OR k LIKE 'market:lot:mm_%'").run();
+            await DB.prepare("DELETE FROM kv WHERE k LIKE 'user:bot_%'").run();
+            await DB.prepare("DELETE FROM kv WHERE k LIKE 'contest_%' OR k IN ('site_top_list','cache:leaderboard')").run();
+            for (const n of agentNames) {
+              await DB.prepare('DELETE FROM kv WHERE k = ?').bind(`user:${n}`).run();
+            }
+          } catch (e) { console.error('migrate finalize:', e.message); }
+        }
+
+        return json({
+          ok: true,
+          scanned,
+          migrated,
+          skipped,
+          errors,
+          done,
+          nextCursor: done ? null : list.cursor,
+        });
       }
 
       // ── АВТОРИЗАЦИЯ ──
